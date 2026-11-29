@@ -571,9 +571,9 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
     const file = selectedFileRef.current;
     if (!file || roleRef.current !== 'host' || transcodeStartedRef.current) return;
 
-    // On cloud free-tier servers (e.g. Render 512MB RAM), uploading multi-GB files for transcode will stall/OOM
-    const isRemoteCloud = !['localhost', '127.0.0.1'].includes(window.location.hostname);
-    if (isRemoteCloud && file.size > 500 * 1024 * 1024) {
+    // On Render's free 512MB RAM tier, uploading multi-GB files for transcode will stall/OOM
+    const isRenderFreeCloud = window.location.hostname.endsWith('.onrender.com');
+    if (isRenderFreeCloud && file.size > 500 * 1024 * 1024) {
       setVideoError(
         `This file (${formatBytes(file.size)}) uses an unsupported codec (MKV/H.265) and is too large for free cloud transcoding. Please select an MP4 (H.264/AAC) or WebM file for instant P2P streaming.`
       );
@@ -669,11 +669,10 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
 
     socketRef.current?.emit('movie-selected', { roomId, movieMeta: meta });
 
-    // Only auto-transcode MKVs on localhost (where PC has full CPU/disk) for multi-audio probing;
-    // on remote cloud servers, let Chrome play H.264 MKVs directly via P2P first!
-    const isLocalhost = ['localhost', '127.0.0.1'].includes(window.location.hostname);
+    // Auto-transcode MKVs on localhost or self-hosted tunnels (not Render free tier) for multi-audio & H.265 support
+    const isRenderCloud = window.location.hostname.endsWith('.onrender.com');
     const isMkvOrUnsupportedContainer = /\.(mkv|avi|wmv|flv|ts)$/i.test(file.name);
-    if (isLocalhost && isMkvOrUnsupportedContainer) {
+    if (!isRenderCloud && isMkvOrUnsupportedContainer) {
       startLiveTranscodeFallback();
       return;
     }

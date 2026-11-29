@@ -1,0 +1,28 @@
+@import "tailwindcss";
+
+@layer base {
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #0f0f17;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #2e2e42;
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #6d28d9;
+  }
+}
+
+.glass-panel {
+  background: rgba(18, 18, 28, 0.78);
+  backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.gradient-accent {
+  background: linear-gradient(135deg, #7c3aed 0%, #2563eb 100%);
+}

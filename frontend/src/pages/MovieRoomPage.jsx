@@ -651,10 +651,15 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
     setTranscodeProgress(null);
     setVideoError('');
 
-    const isMkvOrUnsupportedContainer = /\.(mkv|avi|wmv|flv|ts)$/i.test(file.name);
     const objectUrl = URL.createObjectURL(file);
     localObjectUrlRef.current = objectUrl;
     movieSelectedRef.current = true;
+
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+      videoRef.current.src = objectUrl;
+      videoRef.current.load();
+    }
 
     const meta = await extractVideoMetadata(file);
     setMovieMeta(meta);
@@ -664,16 +669,13 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
 
     socketRef.current?.emit('movie-selected', { roomId, movieMeta: meta });
 
-    // MKV files (multi-audio / DD+5.1 / x264 / HEVC) need FFmpeg probing & live audio track mapping
-    if (isMkvOrUnsupportedContainer) {
+    // Only auto-transcode MKVs on localhost (where PC has full CPU/disk) for multi-audio probing;
+    // on remote cloud servers, let Chrome play H.264 MKVs directly via P2P first!
+    const isLocalhost = ['localhost', '127.0.0.1'].includes(window.location.hostname);
+    const isMkvOrUnsupportedContainer = /\.(mkv|avi|wmv|flv|ts)$/i.test(file.name);
+    if (isLocalhost && isMkvOrUnsupportedContainer) {
       startLiveTranscodeFallback();
       return;
-    }
-
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-      videoRef.current.src = objectUrl;
-      videoRef.current.load();
     }
 
     // If friend is already in room, immediately establish P2P stream

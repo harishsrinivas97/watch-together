@@ -116,9 +116,9 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
               try {
                 const params = sender.getParameters();
                 if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
-                params.encodings[0].maxBitrate = 12_000_000; // 12 Mbps crisp 1080p
+                params.encodings[0].maxBitrate = 3_500_000; // 3.5 Mbps smooth internet P2P default
                 params.encodings[0].scaleResolutionDownBy = 1;
-                params.degradationPreference = 'maintain-resolution';
+                params.degradationPreference = 'balanced';
                 sender.setParameters(params).catch(() => {});
               } catch {
                 // Ignore
@@ -176,8 +176,8 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
               if (!params.encodings || params.encodings.length === 0) {
                 params.encodings = [{}];
               }
-              params.encodings[0].maxBitrate = 12_000_000; // Up to 12 Mbps for crisp 1080p
-              params.degradationPreference = 'maintain-resolution';
+              params.encodings[0].maxBitrate = 3_500_000; // 3.5 Mbps smooth internet P2P default
+              params.degradationPreference = 'balanced';
               sender.setParameters(params).catch(() => {});
             } catch {
               // Ignore if browser restricts setParameters before negotiation
@@ -205,8 +205,8 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
         }
 
         const offer = await pc.createOffer();
-        // Raise SDP bandwidth cap so WebRTC doesn't throttle to ~2 Mbps
-        const sdpWithBitrate = offer.sdp.replace(/(m=video .*\r\n)/g, '$1b=AS:12000\r\n');
+        // Set 4 Mbps SDP bandwidth cap so home internet upload isn't saturated
+        const sdpWithBitrate = offer.sdp.replace(/(m=video .*\r\n)/g, '$1b=AS:4000\r\n');
         await pc.setLocalDescription({ type: offer.type, sdp: sdpWithBitrate });
         socket.emit('webrtc-offer', { offer: pc.localDescription });
       } catch (err) {
@@ -570,6 +570,16 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
   const startLiveTranscodeFallback = useCallback(async () => {
     const file = selectedFileRef.current;
     if (!file || roleRef.current !== 'host' || transcodeStartedRef.current) return;
+
+    // On cloud free-tier servers (e.g. Render 512MB RAM), uploading multi-GB files for transcode will stall/OOM
+    const isRemoteCloud = !['localhost', '127.0.0.1'].includes(window.location.hostname);
+    if (isRemoteCloud && file.size > 500 * 1024 * 1024) {
+      setVideoError(
+        `This file (${formatBytes(file.size)}) uses an unsupported codec (MKV/H.265) and is too large for free cloud transcoding. Please select an MP4 (H.264/AAC) or WebM file for instant P2P streaming.`
+      );
+      return;
+    }
+
     transcodeStartedRef.current = true;
     setVideoError('');
     setTranscodeProgress(0);
@@ -946,7 +956,7 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
                 title="Adaptive Stream Quality"
               >
                 <option value="high">Quality: HD (8 Mbps)</option>
-                <option value="medium">Quality: Medium (3 Mbps)</option>
+                <option value="medium">Quality: Balanced (3.5 Mbps)</option>
                 <option value="low">Quality: Data Saver (1.2 Mbps)</option>
               </select>
             )}
@@ -1000,7 +1010,13 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
                   ) {
                     setDuration(videoRef.current.duration);
                   }
-                  if (videoRef.current.videoWidth === 0 && !transcodeStartedRef.current) {
+                  // Only trigger transcode fallback if videoWidth is 0 AND it's not an already-playing MP4/WebM
+                  if (
+                    videoRef.current.videoWidth === 0 &&
+                    videoRef.current.readyState >= 1 &&
+                    !transcodeStartedRef.current &&
+                    !/\.(mp4|webm)$/i.test(selectedFileRef.current?.name || '')
+                  ) {
                     startLiveTranscodeFallback();
                   }
                 }

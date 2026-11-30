@@ -281,6 +281,23 @@ export default function VideoPlayer({
         </div>
       )}
 
+      {/* Click to Unmute Pill when browser autoplay muted the stream */}
+      {isPlaying && (muted || videoRef.current?.muted) && movieMeta && (
+        <button
+          type="button"
+          onClick={() => {
+            if (videoRef.current) {
+              videoRef.current.muted = false;
+              videoRef.current.volume = volume || 1;
+            }
+            setMuted(false);
+          }}
+          className="absolute right-4 top-4 z-30 inline-flex items-center gap-1.5 rounded-full border border-purple-500/50 bg-black/80 px-3.5 py-1.5 text-xs font-semibold text-white shadow-lg backdrop-blur-md transition hover:bg-purple-600"
+        >
+          <VolumeX className="h-3.5 w-3.5 text-red-400" /> Click to Unmute
+        </button>
+      )}
+
       {/* Buffering overlay */}
       {(isBuffering || peerBuffering) && isPlaying && movieMeta && (
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center bg-black/55 backdrop-blur-xs">

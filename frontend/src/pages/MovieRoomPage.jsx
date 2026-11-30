@@ -585,15 +585,30 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
     setTranscodeProgress(0);
 
     try {
-      const formData = new FormData();
-      formData.append('movie', file);
-      const res = await api.post(`/rooms/${roomId}/transcode-source`, formData, {
-        headers: { 'Content-Type': 'multipart/form-data' },
-        onUploadProgress: (evt) => {
-          if (evt.total) {
-            setTranscodeProgress(Math.round((evt.loaded / evt.total) * 100));
-          }
-        }
+      const CHUNK_SIZE = 20 * 1024 * 1024; // 20 MB chunks bypass proxy upload limits
+      const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+      const uploadId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+      for (let i = 0; i < totalChunks; i++) {
+        const start = i * CHUNK_SIZE;
+        const end = Math.min(file.size, start + CHUNK_SIZE);
+        const blob = file.slice(start, end);
+
+        const formData = new FormData();
+        formData.append('chunk', blob);
+        formData.append('uploadId', uploadId);
+        formData.append('chunkIndex', String(i));
+
+        await api.post(`/rooms/${roomId}/transcode-chunk`, formData, {
+          headers: { 'Content-Type': 'multipart/form-data' }
+        });
+
+        setTranscodeProgress(Math.round(((i + 1) / totalChunks) * 100));
+      }
+
+      const res = await api.post(`/rooms/${roomId}/transcode-complete`, {
+        uploadId,
+        filename: file.name
       });
 
       const baseUrl = res.data.streamUrl;

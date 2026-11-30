@@ -3,7 +3,15 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
-const ffmpegPath = require('@ffmpeg-installer/ffmpeg').path;
+let ffmpegPath = 'ffmpeg';
+try {
+  const installerPath = require('@ffmpeg-installer/ffmpeg').path;
+  if (installerPath && fs.existsSync(installerPath)) {
+    ffmpegPath = installerPath;
+  }
+} catch {
+  ffmpegPath = 'ffmpeg';
+}
 const { authMiddleware, verifyToken } = require('../middleware/auth');
 
 const router = express.Router();
@@ -146,6 +154,68 @@ const storage = multer.diskStorage({
 const upload = multer({
   storage,
   limits: { fileSize: 10 * 1024 * 1024 * 1024 }
+});
+
+// Chunked upload for large MKV/HEVC files (bypasses 413/timeout proxy limits in Codespaces/Nginx)
+const chunkUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 50 * 1024 * 1024 }
+});
+
+router.post('/:roomId/transcode-chunk', authMiddleware, chunkUpload.single('chunk'), (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'No chunk data provided' });
+    }
+    const roomId = req.params.roomId.toUpperCase();
+    const uploadId = String(req.body.uploadId || 'default').replace(/[^a-zA-Z0-9_-]/g, '');
+    const chunkIndex = Number(req.body.chunkIndex || 0);
+    const partPath = path.join(transcodeDir, `${roomId}_${uploadId}.part`);
+
+    if (chunkIndex === 0) {
+      cleanupRoomTranscode(roomId);
+      if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+    }
+
+    fs.appendFileSync(partPath, req.file.buffer);
+    return res.json({ ok: true, chunkIndex });
+  } catch (err) {
+    console.error('Transcode chunk error:', err);
+    return res.status(500).json({ error: 'Chunk upload failed' });
+  }
+});
+
+router.post('/:roomId/transcode-complete', authMiddleware, async (req, res) => {
+  try {
+    const roomId = req.params.roomId.toUpperCase();
+    const uploadId = String(req.body.uploadId || 'default').replace(/[^a-zA-Z0-9_-]/g, '');
+    const ext = path.extname(req.body.filename || '.mkv').toLowerCase() || '.mkv';
+    const partPath = path.join(transcodeDir, `${roomId}_${uploadId}.part`);
+    const finalPath = path.join(transcodeDir, `${roomId}_${Date.now()}${ext}`);
+
+    if (!fs.existsSync(partPath)) {
+      return res.status(404).json({ error: 'Uploaded file parts not found' });
+    }
+
+    fs.renameSync(partPath, finalPath);
+    const mediaInfo = await probeMediaInfo(finalPath);
+
+    roomMediaInfo.set(roomId, {
+      filePath: finalPath,
+      videoCodec: mediaInfo.videoCodec,
+      audioTracks: mediaInfo.audioTracks
+    });
+
+    return res.json({
+      ok: true,
+      streamUrl: `/api/rooms/${roomId}/transcode-stream`,
+      videoCodec: mediaInfo.videoCodec,
+      audioTracks: mediaInfo.audioTracks
+    });
+  } catch (err) {
+    console.error('Transcode complete error:', err);
+    return res.status(500).json({ error: 'Failed to finalize transcode file' });
+  }
 });
 
 // Host uploads MKV/multi-audio/HEVC file and probes all embedded audio tracks

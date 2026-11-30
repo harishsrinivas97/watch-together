@@ -116,9 +116,9 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
               try {
                 const params = sender.getParameters();
                 if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
-                params.encodings[0].maxBitrate = 3_500_000; // 3.5 Mbps smooth internet P2P default
+                params.encodings[0].maxBitrate = 2_000_000; // 2 Mbps smooth internet/mobile P2P default
                 params.encodings[0].scaleResolutionDownBy = 1;
-                params.degradationPreference = 'balanced';
+                params.degradationPreference = 'maintain-framerate';
                 sender.setParameters(params).catch(() => {});
               } catch {
                 // Ignore
@@ -176,8 +176,8 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
               if (!params.encodings || params.encodings.length === 0) {
                 params.encodings = [{}];
               }
-              params.encodings[0].maxBitrate = 3_500_000; // 3.5 Mbps smooth internet P2P default
-              params.degradationPreference = 'balanced';
+              params.encodings[0].maxBitrate = 2_000_000; // 2 Mbps smooth internet/mobile P2P default
+              params.degradationPreference = 'maintain-framerate';
               sender.setParameters(params).catch(() => {});
             } catch {
               // Ignore if browser restricts setParameters before negotiation
@@ -205,8 +205,8 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
         }
 
         const offer = await pc.createOffer();
-        // Set 4 Mbps SDP bandwidth cap so home internet upload isn't saturated
-        const sdpWithBitrate = offer.sdp.replace(/(m=video .*\r\n)/g, '$1b=AS:4000\r\n');
+        // Set 2.5 Mbps SDP bandwidth cap so mobile/home internet streams smoothly without buffering
+        const sdpWithBitrate = offer.sdp.replace(/(m=video .*\r\n)/g, '$1b=AS:2500\r\n');
         await pc.setLocalDescription({ type: offer.type, sdp: sdpWithBitrate });
         socket.emit('webrtc-offer', { offer: pc.localDescription });
       } catch (err) {

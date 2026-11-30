@@ -175,7 +175,10 @@ export default function VideoPlayer({
         playsInline
         preload="auto"
         onClick={onPlayPause}
-        onTimeUpdate={onLocalTimeUpdate}
+        onTimeUpdate={(e) => {
+          onLocalTimeUpdate?.(e);
+          if (isBuffering) onBufferingChange?.(false);
+        }}
         onLoadedMetadata={onLoadedMetadata}
         onWaiting={() => onBufferingChange?.(true)}
         onPlaying={() => onBufferingChange?.(false)}

@@ -225,7 +225,7 @@ export default function VideoPlayer({
                 </span>
                 <input
                   type="file"
-                  accept="video/mp4,video/webm,video/*"
+                  accept="video/*,.mkv,.avi,.mov,.flv,.wmv,.ts,.m4v"
                   className="hidden"
                   onChange={onFileSelect}
                 />

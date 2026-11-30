@@ -1,0 +1,14 @@
+{
+  "name": "Watch Together",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:1-22-bookworm",
+  "forwardPorts": [5000],
+  "portsAttributes": {
+    "5000": {
+      "label": "Watch Together",
+      "onAutoForward": "openBrowser",
+      "visibility": "public"
+    }
+  },
+  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y ffmpeg && cd frontend && npm install && npm run build && cd ../backend && npm install",
+  "postStartCommand": "nohup node /workspaces/watch-together/backend/src/server.js > /tmp/watch-together.log 2>&1 &"
+}

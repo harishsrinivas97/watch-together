@@ -3,14 +3,44 @@ import { Send, Smile, MessageSquare } from 'lucide-react';
 
 const QUICK_EMOJIS = ['🍿', '😂', '😮', '❤️', '🔥', '👏', '😭', '🎬', '🙌', '👀'];
 
-export default function ChatPanel({ messages, currentUserId, onSendMessage }) {
+export default function ChatPanel({
+  messages,
+  currentUserId,
+  typingUser = '',
+  isTheaterMode = false,
+  onTypingChange,
+  onSendMessage
+}) {
   const [text, setText] = useState('');
   const [showEmojis, setShowEmojis] = useState(false);
   const bottomRef = useRef(null);
+  const typingTimerRef = useRef(null);
+  const isTypingRef = useRef(false);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
+
+  useEffect(() => {
+    return () => clearTimeout(typingTimerRef.current);
+  }, []);
+
+  const handleTextChange = (val) => {
+    setText(val);
+    if (!onTypingChange) return;
+
+    if (val.trim() && !isTypingRef.current) {
+      isTypingRef.current = true;
+      onTypingChange(true);
+    }
+    clearTimeout(typingTimerRef.current);
+    typingTimerRef.current = setTimeout(() => {
+      if (isTypingRef.current) {
+        isTypingRef.current = false;
+        onTypingChange(false);
+      }
+    }, 1500);
+  };
 
   const handleSubmit = (e) => {
     e.preventDefault();
@@ -18,10 +48,19 @@ export default function ChatPanel({ messages, currentUserId, onSendMessage }) {
     onSendMessage(text);
     setText('');
     setShowEmojis(false);
+    clearTimeout(typingTimerRef.current);
+    if (isTypingRef.current) {
+      isTypingRef.current = false;
+      onTypingChange?.(false);
+    }
   };
 
   return (
-    <aside className="glass-panel flex h-[480px] flex-col rounded-2xl lg:h-[calc(100vh-11rem)]">
+    <aside
+      className={`glass-panel flex flex-col rounded-2xl ${
+        isTheaterMode ? 'h-[360px]' : 'h-[480px] lg:h-[calc(100vh-11rem)]'
+      }`}
+    >
       <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
         <div className="flex items-center gap-2">
           <MessageSquare className="h-4 w-4 text-purple-400" />
@@ -55,7 +94,7 @@ export default function ChatPanel({ messages, currentUserId, onSendMessage }) {
                   <span className="text-[10px] text-zinc-600">{timeStr}</span>
                 </div>
                 <div
-                  className={`max-w-[85%] rounded-2xl px-3.5 py-2 text-sm leading-relaxed ${
+                  className={`max-w-[85%] break-words rounded-2xl px-3.5 py-2 text-sm leading-relaxed ${
                     isMe
                       ? 'rounded-tr-sm gradient-accent text-white shadow-md shadow-purple-900/20'
                       : 'rounded-tl-sm border border-white/10 bg-white/5 text-zinc-100'
@@ -70,6 +109,12 @@ export default function ChatPanel({ messages, currentUserId, onSendMessage }) {
         <div ref={bottomRef} />
       </div>
 
+      {typingUser && (
+        <div className="px-4 pb-1 text-[11px] italic text-purple-300">
+          {typingUser} is typing...
+        </div>
+      )}
+
       {/* Emoji bar */}
       {showEmojis && (
         <div className="flex flex-wrap gap-1.5 border-t border-white/10 bg-[#12121d] px-3 py-2">
@@ -77,7 +122,7 @@ export default function ChatPanel({ messages, currentUserId, onSendMessage }) {
             <button
               key={emoji}
               type="button"
-              onClick={() => setText((prev) => prev + emoji)}
+              onClick={() => handleTextChange(text + emoji)}
               className="rounded-lg p-1.5 text-lg transition hover:bg-white/10"
             >
               {emoji}
@@ -101,7 +146,7 @@ export default function ChatPanel({ messages, currentUserId, onSendMessage }) {
         <input
           type="text"
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => handleTextChange(e.target.value)}
           placeholder="Message your friend..."
           className="flex-1 rounded-xl border border-white/10 bg-white/5 px-3.5 py-2 text-sm text-white placeholder-zinc-500 outline-none focus:border-purple-500"
         />

@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { Film, Play, Users, ShieldCheck, Zap, Sparkles, ArrowRight, ArrowLeft } from 'lucide-react';
+import { Film, Play, Users, ShieldCheck, Zap, Sparkles, ArrowRight, ArrowLeft, Eye, EyeOff } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { api } from '../utils/api';
+import { api, getApiErrorMessage } from '../utils/api';
 
 export default function LandingPage({ pendingJoinInfo, onAuthenticated }) {
   const { login, register, joinAsGuest } = useAuth();
@@ -9,11 +9,17 @@ export default function LandingPage({ pendingJoinInfo, onAuthenticated }) {
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [resetCode, setResetCode] = useState('');
-  const [resetStep, setResetStep] = useState(1); // 1 = request code, 2 = enter code & new password
+  const [resetStep, setResetStep] = useState(1);
   const [infoMsg, setInfoMsg] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  const focusAuth = (nextMode) => {
+    if (nextMode) setMode(nextMode);
+    document.getElementById('auth-card')?.scrollIntoView({ behavior: 'smooth' });
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -49,7 +55,7 @@ export default function LandingPage({ pendingJoinInfo, onAuthenticated }) {
         }
       }
     } catch (err) {
-      setError(err.response?.data?.error || 'Authentication failed');
+      setError(getApiErrorMessage(err, 'Authentication failed'));
     } finally {
       setSubmitting(false);
     }
@@ -97,30 +103,30 @@ export default function LandingPage({ pendingJoinInfo, onAuthenticated }) {
             </h1>
 
             <p className="mt-5 max-w-2xl text-base leading-relaxed text-zinc-400 sm:text-lg">
-              Pick any MP4 or WebM movie stored on your computer, share a private room link, and watch together in
-              perfect sync—no cloud uploads, no waiting for downloads.
+              Pick any MP4, MKV, WebM, MOV, or AVI movie stored on your computer, share a private room link, and watch
+              together in perfect sync—no cloud storage uploads, no waiting for downloads.
             </p>
 
             <div className="mt-8 flex flex-wrap gap-4">
               <button
-                onClick={() => document.getElementById('auth-card')?.scrollIntoView({ behavior: 'smooth' })}
+                onClick={() => focusAuth('guest')}
                 className="inline-flex items-center gap-2 rounded-xl gradient-accent px-6 py-3.5 text-sm font-semibold text-white shadow-lg shadow-purple-600/30 transition hover:opacity-95"
               >
-                <Play className="h-4 w-4 fill-current" /> Create Room
+                <Play className="h-4 w-4 fill-current" /> Quick Start
               </button>
               <button
-                onClick={() => document.getElementById('auth-card')?.scrollIntoView({ behavior: 'smooth' })}
+                onClick={() => focusAuth('login')}
                 className="inline-flex items-center gap-2 rounded-xl border border-white/15 bg-white/5 px-6 py-3.5 text-sm font-semibold text-white transition hover:bg-white/10"
               >
-                Join Room <ArrowRight className="h-4 w-4" />
+                Sign In <ArrowRight className="h-4 w-4" />
               </button>
             </div>
 
             <div className="mt-12 grid gap-4 sm:grid-cols-3">
               {[
-                { icon: Zap, title: 'Zero Cloud Upload', desc: 'Streams peer-to-peer directly from host PC.' },
+                { icon: Zap, title: 'Zero Server Storage', desc: 'Streams peer-to-peer directly from host PC.' },
                 { icon: Users, title: 'Private 1-on-1', desc: 'Strictly 2 participants per private room.' },
-                { icon: ShieldCheck, title: 'Frame-Accurate Sync', desc: 'Play, pause, seek & speed stay locked.' }
+                { icon: ShieldCheck, title: 'Adaptive Sync', desc: 'Auto-pauses & adapts bitrate if partner buffers.' }
               ].map((item) => (
                 <div key={item.title} className="rounded-2xl border border-white/10 bg-white/[0.03] p-4">
                   <item.icon className="mb-2.5 h-5 w-5 text-purple-400" />
@@ -184,6 +190,7 @@ export default function LandingPage({ pendingJoinInfo, onAuthenticated }) {
                       value={username}
                       onChange={(e) => setUsername(e.target.value)}
                       required={mode === 'register'}
+                      maxLength={50}
                       placeholder={mode === 'guest' ? 'e.g. Alex' : 'Choose a username'}
                       className="w-full rounded-xl border border-white/10 bg-white/5 px-4 py-2.5 text-sm text-white placeholder-zinc-500 outline-none focus:border-purple-500"
                     />
@@ -241,15 +248,25 @@ export default function LandingPage({ pendingJoinInfo, onAuthenticated }) {
                         </button>
                       )}
                     </div>
-                    <input
-                      type="password"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      required
-                      minLength={6}
-                      placeholder="••••••••"
-                      className="w-full rounded-xl border border-white/10 bg-white/5 px-4 py-2.5 text-sm text-white placeholder-zinc-500 outline-none focus:border-purple-500"
-                    />
+                    <div className="relative">
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        required
+                        minLength={6}
+                        placeholder="••••••••"
+                        className="w-full rounded-xl border border-white/10 bg-white/5 px-4 py-2.5 pr-10 text-sm text-white placeholder-zinc-500 outline-none focus:border-purple-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((s) => !s)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white"
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      >
+                        {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                      </button>
+                    </div>
                   </div>
                 )}
 

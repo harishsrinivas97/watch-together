@@ -50,8 +50,24 @@ export function AuthProvider({ children }) {
     const res = await api.post('/auth/avatar', formData, {
       headers: { 'Content-Type': 'multipart/form-data' }
     });
-    setUser((prev) => (prev ? { ...prev, avatar_url: res.data.avatar_url } : prev));
+    if (res.data.token) {
+      localStorage.setItem('wt_token', res.data.token);
+    }
+    if (res.data.user) {
+      setUser(res.data.user);
+    } else {
+      setUser((prev) => (prev ? { ...prev, avatar_url: res.data.avatar_url } : prev));
+    }
     return res.data.avatar_url;
+  };
+
+  const updateProfile = async (username) => {
+    const res = await api.patch('/auth/profile', { username });
+    if (res.data.token) {
+      localStorage.setItem('wt_token', res.data.token);
+    }
+    setUser(res.data.user);
+    return res.data.user;
   };
 
   const logout = () => {
@@ -60,7 +76,7 @@ export function AuthProvider({ children }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, register, joinAsGuest, uploadAvatar, logout }}>
+    <AuthContext.Provider value={{ user, loading, login, register, joinAsGuest, uploadAvatar, updateProfile, logout }}>
       {children}
     </AuthContext.Provider>
   );

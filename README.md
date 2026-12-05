@@ -1,59 +1,22 @@
 # Watch Together — Real-Time Peer-to-Peer Movie Streaming
 
-**Watch Together** is a full-stack real-time movie streaming application that lets two friends watch a locally stored movie together over the internet with synchronized playback, WebRTC peer-to-peer streaming, and live chat—without uploading the movie to any central server.
+**Watch Together** is a full-stack real-time movie streaming application that lets two friends watch a locally stored movie together over the internet with synchronized playback, WebRTC peer-to-peer streaming, zero server movie storage, and live chat.
 
-## Features
-- **Peer-to-Peer Local Movie Streaming (WebRTC):** Host selects an MP4 or WebM file from their computer; it streams directly to the guest via encrypted WebRTC `MediaStream` tracks (`video.captureStream()`). Local file paths are never exposed.
-- **Frame-Accurate Synchronization:** Play, pause, seek, playback speed (`0.5x`–`2x`), periodic drift heartbeat, buffering indicators, and automatic reconnection sync.
-- **Private Rooms (Max 2 Participants):** Unique room IDs + cryptographic invite tokens enforce strict 1-on-1 private access.
-- **Modern Video Player:** Custom controls with Play/Pause, Volume/Mute, Progress Bar, Skip ±10s, Playback Speed, `.vtt`/`.srt` Subtitle loader, Picture-in-Picture, and Fullscreen.
-- **Real-Time Chat:** Integrated side chat with sender name, timestamp, and quick emoji picker.
-- **Authentication:** Register/Login with MySQL + JWT, profile picture upload, or instant Guest login.
-
-## Project Structure
-```
-watch-together/
-├── database/
-│   └── schema.sql            # MySQL schema (users, rooms, watch_sessions, chat_messages)
-├── backend/
-│   ├── .env                  # Server & MySQL configuration
-│   ├── package.json
-│   └── src/
-│       ├── config/db.js      # MySQL pool + automatic in-memory fallback
-│       ├── middleware/auth.js
-│       ├── routes/
-│       │   ├── auth.js       # Register, Login, Guest, Avatar upload
-│       │   └── rooms.js      # Create room, Validate invite, Watch history
-│       ├── socket/
-│       │   └── signaling.js  # Socket.IO WebRTC signaling, sync, chat
-│       └── server.js         # Express + Socket.IO + static production serving
-└── frontend/
-    ├── package.json
-    ├── vite.config.js
-    └── src/
-        ├── context/AuthContext.jsx
-        ├── utils/
-        │   ├── api.js
-        │   └── webrtc.js     # STUN/TURN config, captureStream, metadata/thumbnail
-        ├── components/
-        │   ├── Navbar.jsx
-        │   ├── VideoPlayer.jsx
-        │   └── ChatPanel.jsx
-        └── pages/
-            ├── LandingPage.jsx
-            ├── DashboardPage.jsx
-            └── MovieRoomPage.jsx
-```
+## Key Features
+- **Zero-Server-Storage Streaming:** Movies are NEVER saved onto the server hard drive. Browser-compatible MP4/WebM/MKV files stream directly peer-to-peer via WebRTC; incompatible containers/codecs (e.g., MKV with EAC3/AC3 audio or H.265/HEVC) stream on-demand via an HTTP byte-range **Zero-Disk Source Bridge** into FFmpeg (`0 MB` disk used on server).
+- **Adaptive Partner Buffering Protection:** Automatic ICE candidate queuing, runtime STUN/TURN configuration (`/api/rooms/rtc-config`), automatic adaptive bitrate scaling on network congestion, debounced buffering detection, automatic pause-and-wait when a partner buffers, and one-click stream recovery.
+- **Multi-Audio & Subtitles:** Instant header probing detects embedded multi-language audio tracks (Tamil, Telugu, Hindi, English, etc.) and embedded SRT/ASS/VTT subtitles, alongside external `.vtt`/`.srt` file loading.
+- **Private Rooms (Max 2 Participants):** Unique room IDs + cryptographic invite tokens enforce strict 1-on-1 private access, with invite rotation, active room rejoining, and session watch history.
+- **Real-Time Chat & Reactions:** Live side chat with typing indicators, timestamps, quick emojis, and floating video reactions.
+- **Authentication & Profiles:** Register/Login with MySQL + JWT (plus automatic in-memory fallback for local testing), Guest join, profile editing, avatar upload, and OTP password reset.
 
 ## Installation & Running
 
-### 1. Database Setup (MySQL)
-Run the schema in MySQL:
+### 1. Database Setup (Optional MySQL — falls back to in-memory store automatically)
 ```bash
 mysql -u root -p < database/schema.sql
 ```
-Configure `backend/.env` with your MySQL credentials (`DB_HOST`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`).
-> Note: If MySQL is not running, the backend automatically falls back to an in-memory store for quick testing.
+Configure `backend/.env` (see `backend/.env.example`).
 
 ### 2. Backend Setup
 ```bash
@@ -61,7 +24,6 @@ cd backend
 npm install
 npm start
 ```
-The server starts on `http://localhost:5000` (and serves the built frontend from `frontend/dist` in production).
 
 ### 3. Frontend Setup (Development)
 ```bash
@@ -71,15 +33,18 @@ npm run dev
 ```
 Open `http://localhost:5173`.
 
-### 4. Production Build & Internet Deployment (Two Different Computers)
-1. Build the frontend:
-   ```bash
-   cd frontend && npm run build
-   ```
-2. Start the unified backend server (serves API, Socket.IO, and built React app on port `5000`):
-   ```bash
-   cd backend && npm start
-   ```
-3. **Connecting across different networks over the internet:**
-   - Expose port `5000` over HTTPS (e.g., via Nginx/Caddy, Render, Railway, or `ngrok http 5000` for instant testing). WebRTC `captureStream()` and `MediaStream` require HTTPS on non-localhost origins.
-   - STUN servers (`stun.l.google.com:19302`, `stun.cloudflare.com:3478`) are preconfigured. For strict corporate/mobile symmetric NATs, set `VITE_TURN_URL`, `VITE_TURN_USERNAME`, and `VITE_TURN_PASSWORD` in `frontend/.env` before building.
+### 4. Production Build & Deployment
+
+#### Option A: Single Server (Render, Railway, VPS)
+1. Build frontend: `cd frontend && npm install && npm run build`
+2. Start server: `cd backend && npm start` (serves API, Socket.IO, and `frontend/dist` on `PORT`, default `5000`).
+
+#### Option B: Vercel (Frontend) + Render/Railway/VPS (Backend)
+> **Important:** Vercel hosts the React frontend (`frontend/dist`), while the Node.js backend (Socket.IO signaling + FFmpeg Zero-Disk Source Bridge) must run on a persistent Node host like Render, Railway, Koyeb, or a VPS because Vercel Serverless Functions do not support persistent WebSocket servers or streaming FFmpeg processes.
+1. Deploy `backend/` to Render (using `render.yaml`), Railway, or a Node VPS and copy its `https://...` URL.
+2. Deploy the repo to Vercel (`vercel.json` and `frontend/vercel.json` handle SPA `/room/:id` routing automatically).
+3. In Vercel **Project Settings -> Environment Variables**, set:
+   - `VITE_API_URL=https://your-backend-url.onrender.com`
+4. In your backend environment variables, set `CLIENT_URL=https://your-app.vercel.app`.
+5. For strict corporate/mobile CGNATs, set `TURN_URL`, `TURN_USERNAME`, `TURN_PASSWORD` (or `METERED_DOMAIN` + `METERED_API_KEY`) in backend environment variables (no frontend rebuild required).
+

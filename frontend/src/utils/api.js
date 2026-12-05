@@ -1,6 +1,6 @@
 import axios from 'axios';
 
-const API_BASE = import.meta.env.VITE_API_URL || '';
+export const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
 
 export const api = axios.create({
   baseURL: `${API_BASE}/api`
@@ -15,8 +15,39 @@ api.interceptors.request.use((config) => {
 });
 
 export function getSocketUrl() {
-  if (import.meta.env.VITE_SOCKET_URL) return import.meta.env.VITE_SOCKET_URL;
+  if (import.meta.env.VITE_SOCKET_URL) {
+    return import.meta.env.VITE_SOCKET_URL.replace(/\/+$/, '');
+  }
+  if (API_BASE) return API_BASE;
   return window.location.origin;
+}
+
+export function resolveApiUrl(path) {
+  if (!path) return path;
+  if (/^https?:\/\//i.test(path)) return path;
+  const cleanPath = path.startsWith('/') ? path : `/${path}`;
+  return `${API_BASE}${cleanPath}`;
+}
+
+export function resolveAssetUrl(url, fallbackSeed = 'User') {
+  if (!url) {
+    return `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(fallbackSeed)}`;
+  }
+  if (/^(https?:|data:|blob:)/i.test(url)) return url;
+  return resolveApiUrl(url);
+}
+
+export function getApiErrorMessage(err, fallback = 'Request failed') {
+  const status = err?.response?.status;
+  if (
+    !API_BASE &&
+    (status === 404 || status === 405) &&
+    typeof window !== 'undefined' &&
+    window.location.hostname.endsWith('.vercel.app')
+  ) {
+    return 'Backend API URL is not configured. Set VITE_API_URL in Vercel Environment Variables to your Node backend URL (e.g. Render/Railway) and redeploy.';
+  }
+  return err?.response?.data?.error || fallback;
 }
 
 export function formatBytes(bytes) {

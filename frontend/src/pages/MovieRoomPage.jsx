@@ -13,11 +13,25 @@ import {
   Film,
   HardDrive,
   Clock,
-  Activity
+  Activity,
+  RefreshCw,
+  ShieldAlert,
+  PauseCircle
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { api, getSocketUrl, formatBytes, formatTime } from '../utils/api';
-import { RTC_CONFIG, captureVideoStream, extractVideoMetadata } from '../utils/webrtc';
+import { api, getSocketUrl, resolveApiUrl, resolveAssetUrl, getApiErrorMessage, formatBytes, formatTime } from '../utils/api';
+import {
+  FALLBACK_RTC_CONFIG,
+  QUALITY_TIERS,
+  TIER_ORDER,
+  fetchRtcConfig,
+  supportsNativeHevc,
+  captureVideoStream,
+  extractVideoMetadata,
+  setLocalAudioGain,
+  resumeAudioContext
+} from '../utils/webrtc';
+import { createSourceBridgeClient } from '../utils/sourceBridge';
 import VideoPlayer from '../components/VideoPlayer';
 import ChatPanel from '../components/ChatPanel';
 import Navbar from '../components/Navbar';
@@ -31,54 +45,115 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
   const [participants, setParticipants] = useState({ host: null, guest: null });
   const [movieMeta, setMovieMeta] = useState(null);
   const [messages, setMessages] = useState([]);
+  const [typingUser, setTypingUser] = useState('');
   const [roomError, setRoomError] = useState('');
   const [copied, setCopied] = useState(false);
+  const [theaterMode, setTheaterMode] = useState(false);
 
   // Playback & sync state
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(1);
+  const [volume, setVolume] = useState(1);
+  const [muted, setMuted] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
+  const [pausedForPartner, setPausedForPartner] = useState(false);
+  const [autoPauseOnBuffer, setAutoPauseOnBuffer] = useState(true);
   const [videoError, setVideoError] = useState('');
-  const [transcodeProgress, setTranscodeProgress] = useState(null); // null or 0..100
+  const [transcodeStatus, setTranscodeStatus] = useState(null); // null or descriptive message
   const [transcodeBaseUrl, setTranscodeBaseUrl] = useState(null);
   const [audioTracks, setAudioTracks] = useState([]);
   const [selectedAudioTrack, setSelectedAudioTrack] = useState(0);
   const [audioError, setAudioError] = useState('');
+  const [subtitleTracks, setSubtitleTracks] = useState([]);
+  const [selectedSubtitleTrack, setSelectedSubtitleTrack] = useState(null);
+  const [subtitleUrl, setSubtitleUrl] = useState(null);
+  const [subtitleLoading, setSubtitleLoading] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
 
   // Network & WebRTC state
   const [isOnline, setIsOnline] = useState(navigator.onLine);
   const [socketConnected, setSocketConnected] = useState(false);
   const [streamStatus, setStreamStatus] = useState('idle'); // 'idle' | 'connecting' | 'streaming' | 'disconnected'
-  const [streamStats, setStreamStats] = useState(null); // { bitrateMbps, fps, resolution, rttMs }
-  const [streamQuality, setStreamQuality] = useState('high'); // 'high' (8Mbps) | 'medium' (3Mbps) | 'low' (1.2Mbps)
+  const [streamStats, setStreamStats] = useState(null);
+  const [streamQuality, setStreamQuality] = useState('auto'); // 'auto' | 'high' | 'medium' | 'low' | 'saver'
+  const [activeTier, setActiveTier] = useState('medium');
   const [reactions, setReactions] = useState([]);
 
-  // Refs
+  // Refs for fresh access inside Socket.IO / async callbacks
   const videoRef = useRef(null);
   const socketRef = useRef(null);
   const pcRef = useRef(null);
+  const rtcConfigRef = useRef(FALLBACK_RTC_CONFIG);
+  const iceQueueRef = useRef([]);
+  const audioRoutingRef = useRef(null);
+  const bridgeClientRef = useRef(null);
   const localObjectUrlRef = useRef(null);
+  const subtitleObjectUrlRef = useRef(null);
   const selectedFileRef = useRef(null);
   const transcodeOffsetRef = useRef(0);
-  const transcodeStartedRef = useRef(false);
   const transcodeBaseUrlRef = useRef(null);
+  const streamBaseUrlRef = useRef(null);
+  const allowHevcCopyRef = useRef(false);
+  const hevcRetriedRef = useRef(false);
+  const transcodeFallbackActiveRef = useRef(false);
   const selectedAudioTrackRef = useRef(0);
   const toastTimerRef = useRef(null);
-  const suppressSyncRef = useRef(false);
+  const typingClearTimerRef = useRef(null);
   const roleRef = useRef(null);
+  const participantsRef = useRef({ host: null, guest: null });
+  const movieMetaRef = useRef(null);
   const movieSelectedRef = useRef(false);
+  const isPlayingRef = useRef(false);
+  const isBufferingRef = useRef(false);
+  const autoPauseOnBufferRef = useRef(true);
+  const pausedForPeerBufferRef = useRef(false);
+  const peerBufferPauseTimerRef = useRef(null);
+  const localBufferDebounceRef = useRef(null);
+  const stuckBufferRecoveryTimerRef = useRef(null);
+  const lastRecoveryEmitRef = useRef(0);
   const isOfferingRef = useRef(false);
+  const streamQualityRef = useRef('auto');
+  const activeTierRef = useRef('medium');
+  const lastQualityAdjustRef = useRef(0);
+  const lastPeerBufferTimestampsRef = useRef([]);
+  const hasSavedSessionRef = useRef(false);
+  const currentTimeRef = useRef(0);
+  const startTranscodeStreamRef = useRef(null);
+  const canPlayHandlerRef = useRef(null);
+
+  useEffect(() => {
+    participantsRef.current = participants;
+  }, [participants]);
+
+  useEffect(() => {
+    movieMetaRef.current = movieMeta;
+  }, [movieMeta]);
+
+  useEffect(() => {
+    isPlayingRef.current = isPlaying;
+  }, [isPlaying]);
+
+  useEffect(() => {
+    autoPauseOnBufferRef.current = autoPauseOnBuffer;
+  }, [autoPauseOnBuffer]);
+
+  useEffect(() => {
+    streamQualityRef.current = streamQuality;
+  }, [streamQuality]);
+
+  useEffect(() => {
+    currentTimeRef.current = currentTime;
+  }, [currentTime]);
 
   const showToast = useCallback((msg) => {
     setToastMsg(msg);
     clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToastMsg(''), 3000);
+    toastTimerRef.current = setTimeout(() => setToastMsg(''), 3200);
   }, []);
 
-  // Monitor browser internet connectivity
+  // Browser online/offline status
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
     const onOffline = () => setIsOnline(false);
@@ -90,102 +165,187 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
     };
   }, []);
 
-  // Create or reset RTCPeerConnection
-  const createPeerConnection = useCallback((socket) => {
-    if (pcRef.current) {
-      pcRef.current.close();
-      pcRef.current = null;
+  // Apply WebRTC encoding bitrate + resolution scaling to video senders
+  const applyWebRTCQualityTier = useCallback(async (tierKey) => {
+    const preset = QUALITY_TIERS[tierKey] || QUALITY_TIERS.medium;
+    activeTierRef.current = tierKey;
+    setActiveTier(tierKey);
+
+    const pc = pcRef.current;
+    if (!pc || roleRef.current !== 'host') return;
+
+    for (const sender of pc.getSenders()) {
+      if (sender.track?.kind === 'video') {
+        try {
+          const params = sender.getParameters();
+          if (!params.encodings || params.encodings.length === 0) {
+            params.encodings = [{}];
+          }
+          params.encodings[0].maxBitrate = preset.maxBitrate;
+          params.encodings[0].scaleResolutionDownBy = preset.scaleDown;
+          params.degradationPreference = 'maintain-framerate';
+          await sender.setParameters(params);
+        } catch {
+          // Ignore unsupported browser constraints
+        }
+      }
     }
-
-    const pc = new RTCPeerConnection(RTC_CONFIG);
-
-    pc.onicecandidate = (event) => {
-      if (event.candidate) {
-        socket.emit('webrtc-ice-candidate', { candidate: event.candidate });
-      }
-    };
-
-    pc.onconnectionstatechange = () => {
-      const state = pc.connectionState;
-      if (state === 'connected') {
-        setStreamStatus('streaming');
-        // Re-apply high bitrate & maintain-resolution AFTER ICE/SDP negotiation completes
-        if (roleRef.current === 'host') {
-          pc.getSenders().forEach((sender) => {
-            if (sender.track?.kind === 'video') {
-              try {
-                const params = sender.getParameters();
-                if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
-                params.encodings[0].maxBitrate = 2_000_000; // 2 Mbps smooth internet/mobile P2P default
-                params.encodings[0].scaleResolutionDownBy = 1;
-                params.degradationPreference = 'maintain-framerate';
-                sender.setParameters(params).catch(() => {});
-              } catch {
-                // Ignore
-              }
-            }
-          });
-        }
-      } else if (state === 'connecting') {
-        setStreamStatus('connecting');
-      } else if (state === 'disconnected' || state === 'failed' || state === 'closed') {
-        setStreamStatus('disconnected');
-      }
-    };
-
-    // Guest receives live MediaStream from Host
-    pc.ontrack = (event) => {
-      if (roleRef.current === 'guest' && videoRef.current) {
-        const remoteStream = event.streams?.[0] || new MediaStream([event.track]);
-        if (videoRef.current.srcObject !== remoteStream) {
-          videoRef.current.srcObject = remoteStream;
-        }
-        setStreamStatus('streaming');
-        videoRef.current.play().catch(() => {
-          videoRef.current.muted = true;
-          videoRef.current.play().catch(() => {});
-        });
-      }
-    };
-
-    pcRef.current = pc;
-    return pc;
   }, []);
 
-  // Host initiates WebRTC offer with local video stream tracks
+  const stepDownQualityTier = useCallback(
+    (reasonToast) => {
+      const now = Date.now();
+      if (now - lastQualityAdjustRef.current < 8000) return false;
+      const curIdx = TIER_ORDER.indexOf(activeTierRef.current);
+      if (curIdx === -1 || curIdx >= TIER_ORDER.length - 1) return false;
+      const nextTier = TIER_ORDER[curIdx + 1];
+      lastQualityAdjustRef.current = now;
+      applyWebRTCQualityTier(nextTier);
+      if (reasonToast) showToast(reasonToast(QUALITY_TIERS[nextTier].label));
+      return true;
+    },
+    [applyWebRTCQualityTier, showToast]
+  );
+
+  // Flush queued ICE candidates once remoteDescription is ready
+  const flushIceQueue = useCallback(async (pc) => {
+    while (iceQueueRef.current.length > 0) {
+      const candidate = iceQueueRef.current.shift();
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch (err) {
+        console.warn('Queued ICE candidate error:', err.message);
+      }
+    }
+  }, []);
+
+  // Create or reset RTCPeerConnection
+  const createPeerConnection = useCallback(
+    (socket) => {
+      if (pcRef.current) {
+        pcRef.current.onicecandidate = null;
+        pcRef.current.onconnectionstatechange = null;
+        pcRef.current.ontrack = null;
+        pcRef.current.close();
+        pcRef.current = null;
+      }
+      iceQueueRef.current = [];
+
+      const pc = new RTCPeerConnection(rtcConfigRef.current || FALLBACK_RTC_CONFIG);
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate && socket.connected) {
+          socket.emit('webrtc-ice-candidate', { candidate: event.candidate });
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        const state = pc.connectionState;
+        if (state === 'connected') {
+          setStreamStatus('streaming');
+          if (roleRef.current === 'host') {
+            const targetTier = streamQualityRef.current === 'auto' ? activeTierRef.current : streamQualityRef.current;
+            applyWebRTCQualityTier(targetTier);
+          }
+        } else if (state === 'connecting') {
+          setStreamStatus('connecting');
+        } else if (state === 'failed') {
+          setStreamStatus('disconnected');
+          if (roleRef.current === 'host' && typeof pc.restartIce === 'function') {
+            pc.restartIce();
+          } else if (roleRef.current === 'guest') {
+            socket.emit('request-stream-recovery', { reason: 'ice-failed' });
+          }
+        } else if (state === 'disconnected' || state === 'closed') {
+          setStreamStatus('disconnected');
+        }
+      };
+
+      // Guest receives live MediaStream from Host
+      pc.ontrack = (event) => {
+        if (roleRef.current === 'guest' && videoRef.current) {
+          const remoteStream = event.streams?.[0] || new MediaStream([event.track]);
+          if (videoRef.current.srcObject !== remoteStream) {
+            videoRef.current.srcObject = remoteStream;
+          }
+          setStreamStatus('streaming');
+          if (isPlayingRef.current) {
+            videoRef.current.play().catch(() => {
+              videoRef.current.muted = true;
+              setMuted(true);
+              videoRef.current.play().catch(() => {});
+            });
+          }
+        }
+      };
+
+      pcRef.current = pc;
+      return pc;
+    },
+    [applyWebRTCQualityTier]
+  );
+
+  // Host starts or renegotiates WebRTC MediaStream offer
   const startHostWebRTCStream = useCallback(
-    async (socket) => {
-      if (roleRef.current !== 'host' || !videoRef.current || !movieSelectedRef.current) return;
-      if (isOfferingRef.current) return; // Prevent duplicate simultaneous offers (peer-joined + stream-requested)
+    async (socket, { forceRenegotiate = false } = {}) => {
+      if (roleRef.current !== 'host' || !videoRef.current || !movieSelectedRef.current || !socket?.connected) return;
+      if (videoRef.current.readyState < 2 && videoRef.current.videoWidth === 0) return;
+      if (isOfferingRef.current && !forceRenegotiate) return;
 
       try {
         isOfferingRef.current = true;
-        setStreamStatus('connecting');
-        const stream = captureVideoStream(videoRef.current);
+        const stream = captureVideoStream(videoRef.current, audioRoutingRef);
         if (!stream || stream.getTracks().length === 0) {
           isOfferingRef.current = false;
           return;
         }
 
+        // Fast track swap without dropping connection if peer connection is already live and track kinds match
+        const existingPc = pcRef.current;
+        if (!forceRenegotiate && existingPc && existingPc.connectionState === 'connected') {
+          const senders = existingPc.getSenders();
+          const newVideoTrack = stream.getVideoTracks()[0];
+          const newAudioTrack = stream.getAudioTracks()[0];
+          const videoSender = senders.find((s) => s.track?.kind === 'video');
+          const audioSender = senders.find((s) => s.track?.kind === 'audio');
+
+          const canReplace =
+            (!newVideoTrack || videoSender) && (!newAudioTrack || audioSender);
+
+          if (canReplace) {
+            if (newVideoTrack && videoSender && videoSender.track !== newVideoTrack) {
+              await videoSender.replaceTrack(newVideoTrack);
+            }
+            if (newAudioTrack && audioSender && audioSender.track !== newAudioTrack) {
+              await audioSender.replaceTrack(newAudioTrack);
+            }
+            isOfferingRef.current = false;
+            return;
+          }
+        }
+
+        setStreamStatus('connecting');
         const pc = createPeerConnection(socket);
+        const tierKey = streamQualityRef.current === 'auto' ? activeTierRef.current : streamQualityRef.current;
+        const preset = QUALITY_TIERS[tierKey] || QUALITY_TIERS.medium;
+
         stream.getTracks().forEach((track) => {
           const sender = pc.addTrack(track, stream);
           if (track.kind === 'video') {
             try {
               const params = sender.getParameters();
-              if (!params.encodings || params.encodings.length === 0) {
-                params.encodings = [{}];
-              }
-              params.encodings[0].maxBitrate = 2_000_000; // 2 Mbps smooth internet/mobile P2P default
+              if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+              params.encodings[0].maxBitrate = preset.maxBitrate;
+              params.encodings[0].scaleResolutionDownBy = preset.scaleDown;
               params.degradationPreference = 'maintain-framerate';
               sender.setParameters(params).catch(() => {});
             } catch {
-              // Ignore if browser restricts setParameters before negotiation
+              // Ignore pre-negotiation restriction
             }
           }
         });
 
-        // Prefer H.264 / VP9 over VP8 for sharper 1080p movie streaming
+        // Prefer H.264 / VP9 for cleaner movie quality
         if (typeof RTCRtpReceiver !== 'undefined' && RTCRtpReceiver.getCapabilities) {
           const caps = RTCRtpReceiver.getCapabilities('video')?.codecs || [];
           const preferred = [
@@ -198,16 +358,14 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
               try {
                 t.setCodecPreferences(preferred);
               } catch {
-                // Ignore if codec preferences unsupported
+                // Ignore if unsupported
               }
             }
           });
         }
 
         const offer = await pc.createOffer();
-        // Set 2.5 Mbps SDP bandwidth cap so mobile/home internet streams smoothly without buffering
-        const sdpWithBitrate = offer.sdp.replace(/(m=video .*\r\n)/g, '$1b=AS:2500\r\n');
-        await pc.setLocalDescription({ type: offer.type, sdp: sdpWithBitrate });
+        await pc.setLocalDescription(offer);
         socket.emit('webrtc-offer', { offer: pc.localDescription });
       } catch (err) {
         console.error('WebRTC host offer error:', err);
@@ -215,23 +373,129 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
       } finally {
         setTimeout(() => {
           isOfferingRef.current = false;
-        }, 1000);
+        }, 700);
       }
     },
     [createPeerConnection]
   );
 
-  // Validate room & connect Socket.IO signaling
+  // Guest smooth timeline interpolation between 2-second host heartbeats
+  useEffect(() => {
+    if (role !== 'guest' || !isPlaying || isBuffering || pausedForPartner) return;
+    const timer = setInterval(() => {
+      setCurrentTime((prev) => prev + 0.25 * playbackRate);
+    }, 250);
+    return () => clearInterval(timer);
+  }, [role, isPlaying, isBuffering, pausedForPartner, playbackRate]);
+
+  // Debounced buffering status reporter + Guest stuck-buffer auto-recovery
+  const handleBufferingChange = useCallback((buffering) => {
+    const socket = socketRef.current;
+
+    if (!buffering || !isPlayingRef.current || !movieMetaRef.current) {
+      clearTimeout(localBufferDebounceRef.current);
+      clearTimeout(stuckBufferRecoveryTimerRef.current);
+      if (isBufferingRef.current) {
+        isBufferingRef.current = false;
+        setIsBuffering(false);
+        socket?.emit('buffering-status', { buffering: false });
+      }
+      return;
+    }
+
+    if (isBufferingRef.current) return;
+
+    clearTimeout(localBufferDebounceRef.current);
+    localBufferDebounceRef.current = setTimeout(() => {
+      if (!isPlayingRef.current) return;
+      isBufferingRef.current = true;
+      setIsBuffering(true);
+      socket?.emit('buffering-status', { buffering: true });
+
+      // If Guest stays stuck buffering for > 4.5s, trigger automatic recovery & bitrate stepdown
+      if (roleRef.current === 'guest') {
+        clearTimeout(stuckBufferRecoveryTimerRef.current);
+        stuckBufferRecoveryTimerRef.current = setTimeout(() => {
+          const now = Date.now();
+          if (isBufferingRef.current && isPlayingRef.current && now - lastRecoveryEmitRef.current > 10000) {
+            lastRecoveryEmitRef.current = now;
+            socket?.emit('request-quality-stepdown');
+            socket?.emit('request-stream-recovery', { reason: 'guest-stuck-buffer' });
+            showToast('Optimizing stream quality for smoother playback...');
+          }
+        }, 4500);
+      }
+    }, 850);
+  }, [showToast]);
+
+  // Host: Automatically pause & wait if Partner buffers > 1.2s, and resume when Partner recovers
+  useEffect(() => {
+    if (role !== 'host') return;
+    const guestBuffering = Boolean(participants.guest?.buffering && participants.guest?.connected);
+
+    if (guestBuffering && autoPauseOnBuffer && isPlayingRef.current && !pausedForPeerBufferRef.current) {
+      clearTimeout(peerBufferPauseTimerRef.current);
+      peerBufferPauseTimerRef.current = setTimeout(() => {
+        if (!participantsRef.current.guest?.buffering || !isPlayingRef.current) return;
+        const video = videoRef.current;
+        if (!video) return;
+
+        pausedForPeerBufferRef.current = true;
+        setPausedForPartner(true);
+        video.pause();
+        setIsPlaying(false);
+
+        const liveTime = transcodeOffsetRef.current + video.currentTime;
+        socketRef.current?.emit('sync-playback', {
+          action: 'buffer-wait',
+          isPlaying: false,
+          currentTime: liveTime,
+          playbackRate: video.playbackRate
+        });
+        showToast('Paused briefly while partner catches up...');
+      }, 1200);
+    } else if (!guestBuffering) {
+      clearTimeout(peerBufferPauseTimerRef.current);
+      if (pausedForPeerBufferRef.current) {
+        pausedForPeerBufferRef.current = false;
+        setPausedForPartner(false);
+        const video = videoRef.current;
+        if (video) {
+          resumeAudioContext(audioRoutingRef);
+          video.play().catch(() => {});
+          setIsPlaying(true);
+          const liveTime = transcodeOffsetRef.current + video.currentTime;
+          socketRef.current?.emit('sync-playback', {
+            action: 'buffer-resume',
+            isPlaying: true,
+            currentTime: liveTime,
+            playbackRate: video.playbackRate
+          });
+          showToast('Partner ready — resuming playback!');
+        }
+      }
+    }
+
+    return () => clearTimeout(peerBufferPauseTimerRef.current);
+  }, [role, participants.guest?.buffering, participants.guest?.connected, autoPauseOnBuffer, showToast]);
+
+  // Validate room, fetch ICE config, and connect Socket.IO signaling
   useEffect(() => {
     let active = true;
+    bridgeClientRef.current = createSourceBridgeClient({
+      roomId,
+      getFile: () => selectedFileRef.current
+    });
 
     async function initRoom() {
       try {
-        const res = await api.get(`/rooms/${roomId}`, {
-          params: inviteToken ? { token: inviteToken } : {}
-        });
+        const [roomRes, rtcCfg] = await Promise.all([
+          api.get(`/rooms/${roomId}`, { params: inviteToken ? { token: inviteToken } : {} }),
+          fetchRtcConfig(api)
+        ]);
         if (!active) return;
-        setRoomInfo(res.data.room);
+        rtcConfigRef.current = rtcCfg;
+        setRoomInfo(roomRes.data.room);
 
         const token = localStorage.getItem('wt_token');
         const socket = io(getSocketUrl(), {
@@ -257,9 +521,13 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
 
             if (resp.movieMeta) {
               setMovieMeta(resp.movieMeta);
+              setDuration(resp.movieMeta.duration || 0);
             }
             if (Array.isArray(resp.audioTracks)) {
               setAudioTracks(resp.audioTracks);
+            }
+            if (Array.isArray(resp.subtitleTracks)) {
+              setSubtitleTracks(resp.subtitleTracks);
             }
             if (typeof resp.selectedAudioTrack === 'number') {
               setSelectedAudioTrack(resp.selectedAudioTrack);
@@ -271,19 +539,21 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
               setPlaybackRate(resp.playbackState.playbackRate || 1);
             }
 
-            // If guest reconnects while movie is already loaded, request stream
             if (resp.role === 'guest' && resp.movieMeta) {
               socket.emit('request-stream');
             }
-            // If host reconnects and already has local file loaded, re-offer stream
             if (resp.role === 'host' && movieSelectedRef.current && resp.participants?.guest?.connected) {
-              startHostWebRTCStream(socket);
+              startHostWebRTCStream(socket, { forceRenegotiate: true });
             }
           });
         });
 
         socket.on('disconnect', () => {
           setSocketConnected(false);
+        });
+
+        socket.on('bridge-pull', (payload) => {
+          bridgeClientRef.current?.handlePull(payload);
         });
 
         socket.on('participants-updated', (data) => {
@@ -293,17 +563,34 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
         socket.on('peer-joined', ({ role: joinedRole, user: joinedUser }) => {
           showToast(`${joinedUser?.username || 'Your friend'} joined the room`);
           if (joinedRole === 'guest' && roleRef.current === 'host' && movieSelectedRef.current) {
-            startHostWebRTCStream(socket);
+            startHostWebRTCStream(socket, { forceRenegotiate: true });
+          }
+        });
+
+        socket.on('peer-disconnected', ({ role: leftRole }) => {
+          if (leftRole === 'guest') {
+            setStreamStatus('idle');
+            pausedForPeerBufferRef.current = false;
+            setPausedForPartner(false);
           }
         });
 
         socket.on('stream-requested', () => {
-          if (
-            roleRef.current === 'host' &&
-            movieSelectedRef.current &&
-            pcRef.current?.connectionState !== 'connected'
-          ) {
-            startHostWebRTCStream(socket);
+          if (roleRef.current === 'host' && movieSelectedRef.current) {
+            startHostWebRTCStream(socket, { forceRenegotiate: true });
+          }
+        });
+
+        socket.on('quality-stepdown-requested', () => {
+          if (roleRef.current === 'host' && streamQualityRef.current === 'auto') {
+            lastPeerBufferTimestampsRef.current.push(Date.now());
+            stepDownQualityTier((label) => `Adjusted quality to ${label} for partner`);
+          }
+        });
+
+        socket.on('stream-recovery-requested', () => {
+          if (roleRef.current === 'host' && movieSelectedRef.current) {
+            startHostWebRTCStream(socket, { forceRenegotiate: true });
           }
         });
 
@@ -312,39 +599,39 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
           setDuration(meta.duration || 0);
           setCurrentTime(0);
           setIsPlaying(false);
+          setIsBuffering(false);
+          isBufferingRef.current = false;
         });
 
-        socket.on('audio-tracks-updated', ({ audioTracks: tracks, selectedAudioTrack: activeIdx }) => {
+        socket.on('audio-tracks-updated', ({ audioTracks: tracks, selectedAudioTrack: activeIdx, subtitleTracks: subs }) => {
           setAudioTracks(tracks || []);
           setSelectedAudioTrack(Number(activeIdx || 0));
           selectedAudioTrackRef.current = Number(activeIdx || 0);
+          if (Array.isArray(subs)) {
+            setSubtitleTracks(subs);
+          }
         });
 
         socket.on('change-audio-track', ({ trackIndex, senderRole }) => {
           const idx = Number(trackIndex || 0);
           setSelectedAudioTrack(idx);
           selectedAudioTrackRef.current = idx;
-          if (senderRole === 'guest' && roleRef.current === 'host' && transcodeBaseUrlRef.current && videoRef.current) {
+          if (senderRole === 'guest' && roleRef.current === 'host' && streamBaseUrlRef.current && videoRef.current) {
             const video = videoRef.current;
             const resumeSec = Math.max(0, Math.floor(transcodeOffsetRef.current + video.currentTime));
             const wasPlaying = !video.paused;
-            transcodeOffsetRef.current = resumeSec;
-            const token = localStorage.getItem('wt_token');
-            video.src = `${transcodeBaseUrlRef.current}?start=${resumeSec}&audio=${idx}&token=${encodeURIComponent(token)}`;
-            video.load();
-            if (wasPlaying) {
-              video.addEventListener('canplay', () => video.play().catch(() => {}), { once: true });
-            }
+            startTranscodeStreamRef.current?.(resumeSec, idx, wasPlaying);
           }
         });
 
-        // WebRTC Signaling handlers
+        // WebRTC Signaling handlers with ICE queue
         socket.on('webrtc-offer', async ({ offer }) => {
           if (roleRef.current !== 'guest') return;
           try {
             setStreamStatus('connecting');
             const pc = createPeerConnection(socket);
             await pc.setRemoteDescription(new RTCSessionDescription(offer));
+            await flushIceQueue(pc);
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
             socket.emit('webrtc-answer', { answer });
@@ -357,43 +644,52 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
           if (roleRef.current !== 'host' || !pcRef.current) return;
           try {
             await pcRef.current.setRemoteDescription(new RTCSessionDescription(answer));
+            await flushIceQueue(pcRef.current);
           } catch (err) {
             console.error('Error handling WebRTC answer:', err);
           }
         });
 
         socket.on('webrtc-ice-candidate', async ({ candidate }) => {
-          if (!pcRef.current || !candidate) return;
+          if (!candidate) return;
+          const pc = pcRef.current;
+          if (!pc || !pc.remoteDescription) {
+            iceQueueRef.current.push(candidate);
+            return;
+          }
           try {
-            await pcRef.current.addIceCandidate(new RTCIceCandidate(candidate));
+            await pc.addIceCandidate(new RTCIceCandidate(candidate));
           } catch (err) {
-            console.error('ICE candidate error:', err);
+            console.warn('ICE candidate error:', err.message);
           }
         });
 
         // Real-time Playback Sync
-        socket.on('sync-playback', async ({ isPlaying: nextPlaying, currentTime: nextTime, playbackRate: nextRate }) => {
+        socket.on('sync-playback', async ({ action, isPlaying: nextPlaying, currentTime: nextTime, playbackRate: nextRate, senderName }) => {
           const video = videoRef.current;
           if (!video) return;
-          suppressSyncRef.current = true;
 
-          if (typeof nextRate === 'number' && video.playbackRate !== nextRate) {
-            video.playbackRate = nextRate;
+          if (action && senderName) {
+            if (action === 'seek') showToast(`${senderName} jumped to ${formatTime(nextTime)}`);
+            else if (action === 'rate') showToast(`${senderName} set speed to ${nextRate}x`);
+          }
+
+          if (typeof nextRate === 'number') {
             setPlaybackRate(nextRate);
+            if (roleRef.current === 'host' && video.playbackRate !== nextRate) {
+              video.playbackRate = nextRate;
+            }
           }
 
           if (typeof nextTime === 'number' && roleRef.current === 'host') {
             const liveHostTime = transcodeOffsetRef.current + video.currentTime;
-            if (Math.abs(liveHostTime - nextTime) > 0.8) {
+            if (Math.abs(liveHostTime - nextTime) > 0.9) {
               if (transcodeBaseUrlRef.current) {
-                const startSec = Math.max(0, Math.floor(nextTime));
-                transcodeOffsetRef.current = startSec;
-                const token = localStorage.getItem('wt_token');
-                video.src = `${transcodeBaseUrlRef.current}?start=${startSec}&audio=${selectedAudioTrackRef.current}&token=${encodeURIComponent(token)}`;
-                video.load();
-              } else {
-                video.currentTime = nextTime;
+                startTranscodeStreamRef.current?.(Math.max(0, Math.floor(nextTime)), selectedAudioTrackRef.current, Boolean(nextPlaying));
+                setCurrentTime(nextTime);
+                return;
               }
+              video.currentTime = nextTime;
             }
           }
           if (typeof nextTime === 'number') {
@@ -401,32 +697,35 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
           }
 
           if (nextPlaying) {
+            pausedForPeerBufferRef.current = false;
+            setPausedForPartner(false);
             setIsPlaying(true);
             try {
+              resumeAudioContext(audioRoutingRef);
               await video.play();
             } catch {
-              // Autoplay policy fallback if unmuted before user interaction
               video.muted = true;
+              setMuted(true);
               await video.play().catch(() => {});
             }
           } else {
             setIsPlaying(false);
             video.pause();
+            if (isBufferingRef.current) {
+              isBufferingRef.current = false;
+              setIsBuffering(false);
+            }
           }
-
-          setTimeout(() => {
-            suppressSyncRef.current = false;
-          }, 250);
         });
 
-        // Periodic heartbeat from host keeps guest's UI timestamp & playbackRate locked
+        // Periodic heartbeat from host keeps guest UI timestamp & state locked
         socket.on('sync-heartbeat', ({ currentTime: hostTime, isPlaying: hostPlaying, playbackRate: hostRate }) => {
           if (roleRef.current === 'guest') {
             setCurrentTime(hostTime);
             setIsPlaying(hostPlaying);
             setPlaybackRate(hostRate);
             if (videoRef.current) {
-              if (hostPlaying && videoRef.current.paused) {
+              if (hostPlaying && videoRef.current.paused && videoRef.current.srcObject) {
                 videoRef.current.play().catch(() => {});
               } else if (!hostPlaying && !videoRef.current.paused) {
                 videoRef.current.pause();
@@ -439,6 +738,16 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
           setMessages((prev) => [...prev, msg]);
         });
 
+        socket.on('chat-typing', ({ username: typer, typing }) => {
+          clearTimeout(typingClearTimerRef.current);
+          if (typing) {
+            setTypingUser(typer || 'Friend');
+            typingClearTimerRef.current = setTimeout(() => setTypingUser(''), 2500);
+          } else {
+            setTypingUser('');
+          }
+        });
+
         socket.on('video-reaction', (reaction) => {
           const item = { ...reaction, left: 15 + Math.floor(Math.random() * 70) };
           setReactions((prev) => [...prev.slice(-12), item]);
@@ -447,12 +756,16 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
           }, 2600);
         });
 
+        socket.on('session-replaced', ({ reason }) => {
+          setRoomError(reason || 'Session opened in another window.');
+        });
+
         socket.on('room-closed', ({ reason }) => {
           setRoomError(reason || 'The room has been closed.');
         });
       } catch (err) {
         if (!active) return;
-        setRoomError(err.response?.data?.error || 'Unable to join room');
+        setRoomError(getApiErrorMessage(err, 'Unable to join room'));
       }
     }
 
@@ -460,19 +773,23 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
 
     return () => {
       active = false;
-      if (localObjectUrlRef.current) {
-        URL.revokeObjectURL(localObjectUrlRef.current);
+      clearTimeout(toastTimerRef.current);
+      clearTimeout(localBufferDebounceRef.current);
+      clearTimeout(stuckBufferRecoveryTimerRef.current);
+      clearTimeout(peerBufferPauseTimerRef.current);
+      clearTimeout(typingClearTimerRef.current);
+      bridgeClientRef.current?.abortAll();
+      if (localObjectUrlRef.current) URL.revokeObjectURL(localObjectUrlRef.current);
+      if (subtitleObjectUrlRef.current) URL.revokeObjectURL(subtitleObjectUrlRef.current);
+      if (audioRoutingRef.current?.ctx) {
+        audioRoutingRef.current.ctx.close().catch(() => {});
       }
-      if (pcRef.current) {
-        pcRef.current.close();
-      }
-      if (socketRef.current) {
-        socketRef.current.disconnect();
-      }
+      if (pcRef.current) pcRef.current.close();
+      if (socketRef.current) socketRef.current.disconnect();
     };
-  }, [roomId, inviteToken, createPeerConnection, startHostWebRTCStream]);
+  }, [roomId, inviteToken, createPeerConnection, flushIceQueue, startHostWebRTCStream, stepDownQualityTier, showToast]);
 
-  // Live WebRTC Telemetry (Bitrate, FPS, Resolution, RTT) via RTCPeerConnection.getStats()
+  // Live WebRTC Telemetry & Automatic Adaptive Bitrate (ABR)
   useEffect(() => {
     if (streamStatus !== 'streaming' || !pcRef.current) {
       setStreamStats(null);
@@ -480,6 +797,8 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
     }
 
     let lastBytes = 0;
+    let lastPacketsSent = 0;
+    let lastPacketsLost = 0;
     let lastTime = Date.now();
 
     const timer = setInterval(async () => {
@@ -488,6 +807,8 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
       try {
         const stats = await pc.getStats();
         let bytes = 0;
+        let packetsSent = 0;
+        let packetsLost = 0;
         let fps = 0;
         let width = 0;
         let height = 0;
@@ -499,9 +820,16 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
             report.kind === 'video'
           ) {
             bytes = report.bytesSent ?? report.bytesReceived ?? 0;
+            packetsSent = report.packetsSent ?? report.packetsReceived ?? 0;
             fps = Math.round(report.framesPerSecond || 0);
             width = report.frameWidth || 0;
             height = report.frameHeight || 0;
+          }
+          if (report.type === 'remote-inbound-rtp' && report.kind === 'video') {
+            packetsLost = report.packetsLost ?? 0;
+            if (typeof report.roundTripTime === 'number') {
+              rttMs = Math.round(report.roundTripTime * 1000);
+            }
           }
           if (report.type === 'candidate-pair' && report.state === 'succeeded' && report.currentRoundTripTime) {
             rttMs = Math.round(report.currentRoundTripTime * 1000);
@@ -511,7 +839,14 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
         const now = Date.now();
         const dt = (now - lastTime) / 1000;
         const bitrateMbps = lastBytes > 0 && dt > 0 ? (((bytes - lastBytes) * 8) / dt / 1_000_000).toFixed(2) : '0.00';
+
+        const dSent = packetsSent - lastPacketsSent;
+        const dLost = Math.max(0, packetsLost - lastPacketsLost);
+        const lossPct = dSent + dLost > 0 ? (dLost / (dSent + dLost)) * 100 : 0;
+
         lastBytes = bytes;
+        lastPacketsSent = packetsSent;
+        lastPacketsLost = packetsLost;
         lastTime = now;
 
         setStreamStats({
@@ -520,42 +855,46 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
           resolution: width && height ? `${width}x${height}` : null,
           rttMs
         });
+
+        // Auto-adaptive bitrate controller on Host
+        if (roleRef.current === 'host' && streamQualityRef.current === 'auto' && isPlayingRef.current) {
+          if (lossPct > 3.5 || (rttMs !== null && rttMs > 380)) {
+            stepDownQualityTier((label) => `Network congested — adapted to ${label}`);
+          } else if (
+            lossPct < 0.4 &&
+            (rttMs === null || rttMs < 110) &&
+            !participantsRef.current.guest?.buffering &&
+            now - lastQualityAdjustRef.current > 25000
+          ) {
+            const curIdx = TIER_ORDER.indexOf(activeTierRef.current);
+            if (curIdx > 0) {
+              const nextTier = TIER_ORDER[curIdx - 1];
+              lastQualityAdjustRef.current = now;
+              applyWebRTCQualityTier(nextTier);
+            }
+          }
+        }
       } catch {
-        // Ignore transient stats read errors
+        // Ignore transient stats errors
       }
     }, 2000);
 
     return () => clearInterval(timer);
-  }, [streamStatus]);
+  }, [streamStatus, applyWebRTCQualityTier, stepDownQualityTier]);
 
-  // Host dynamically adjusts WebRTC stream bitrate/resolution on the fly
   const handleStreamQualityChange = async (preset) => {
     setStreamQuality(preset);
-    const pc = pcRef.current;
-    if (!pc || role !== 'host') return;
-    const maxBitrate = preset === 'high' ? 8_000_000 : preset === 'medium' ? 3_000_000 : 1_200_000;
-    const scaleDown = preset === 'high' ? 1 : preset === 'medium' ? 1.5 : 2;
-
-    for (const sender of pc.getSenders()) {
-      if (sender.track?.kind === 'video') {
-        try {
-          const params = sender.getParameters();
-          if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
-          params.encodings[0].maxBitrate = maxBitrate;
-          params.encodings[0].scaleResolutionDownBy = scaleDown;
-          await sender.setParameters(params);
-        } catch {
-          // Ignore if unsupported
-        }
-      }
-    }
+    streamQualityRef.current = preset;
+    const tierKey = preset === 'auto' ? 'medium' : preset;
+    await applyWebRTCQualityTier(tierKey);
+    showToast(preset === 'auto' ? 'Stream quality set to Auto Adaptive' : `Quality set to ${QUALITY_TIERS[tierKey]?.label}`);
   };
 
-  // Host periodic timestamp heartbeat (every 2 seconds while playing)
+  // Host periodic timestamp heartbeat (every 2 seconds)
   useEffect(() => {
     if (role !== 'host') return;
     const interval = setInterval(() => {
-      if (videoRef.current && socketRef.current?.connected) {
+      if (videoRef.current && socketRef.current?.connected && movieSelectedRef.current) {
         socketRef.current.emit('sync-heartbeat', {
           currentTime: transcodeOffsetRef.current + videoRef.current.currentTime,
           isPlaying: !videoRef.current.paused,
@@ -566,115 +905,76 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
     return () => clearInterval(interval);
   }, [role]);
 
-  // Automatic fallback to live FFmpeg transcoding when browser cannot decode MKV/H.265
-  const startLiveTranscodeFallback = useCallback(async () => {
-    const file = selectedFileRef.current;
-    if (!file || roleRef.current !== 'host' || transcodeStartedRef.current) return;
+  // Start live FFmpeg fMP4 stream backed by Zero-Disk Source Bridge
+  const startTranscodeStream = useCallback((startSec = 0, audioIdx = 0, autoPlayAfterLoad = false) => {
+    const baseUrl = streamBaseUrlRef.current;
+    const video = videoRef.current;
+    if (!baseUrl || !video) return;
 
-    // On Render's free 512MB RAM tier, uploading multi-GB files for transcode will stall/OOM
-    const isRenderFreeCloud = window.location.hostname.endsWith('.onrender.com');
-    if (isRenderFreeCloud && file.size > 500 * 1024 * 1024) {
-      setVideoError(
-        `This file (${formatBytes(file.size)}) uses an unsupported codec (MKV/H.265) and is too large for free cloud transcoding. Please select an MP4 (H.264/AAC) or WebM file for instant P2P streaming.`
-      );
-      return;
-    }
-
-    transcodeStartedRef.current = true;
+    const cleanStart = Math.max(0, Math.floor(startSec));
+    transcodeFallbackActiveRef.current = true;
+    setTranscodeBaseUrl(baseUrl);
+    transcodeBaseUrlRef.current = baseUrl;
+    transcodeOffsetRef.current = cleanStart;
     setVideoError('');
-    setTranscodeProgress(0);
+    setTranscodeStatus('Preparing live stream (0 MB server disk)...');
 
-    try {
-      const CHUNK_SIZE = 20 * 1024 * 1024; // 20 MB chunks bypass proxy upload limits
-      const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
-      const uploadId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-
-      for (let i = 0; i < totalChunks; i++) {
-        const start = i * CHUNK_SIZE;
-        const end = Math.min(file.size, start + CHUNK_SIZE);
-        const blob = file.slice(start, end);
-
-        const formData = new FormData();
-        formData.append('chunk', blob);
-        formData.append('uploadId', uploadId);
-        formData.append('chunkIndex', String(i));
-
-        await api.post(`/rooms/${roomId}/transcode-chunk`, formData, {
-          headers: { 'Content-Type': 'multipart/form-data' }
-        });
-
-        setTranscodeProgress(Math.round(((i + 1) / totalChunks) * 100));
-      }
-
-      const res = await api.post(`/rooms/${roomId}/transcode-complete`, {
-        uploadId,
-        filename: file.name
-      });
-
-      const baseUrl = res.data.streamUrl;
-      const detectedTracks = res.data.audioTracks || [];
-      setTranscodeBaseUrl(baseUrl);
-      transcodeBaseUrlRef.current = baseUrl;
-      setAudioTracks(detectedTracks);
-      setSelectedAudioTrack(0);
-      selectedAudioTrackRef.current = 0;
-      setAudioError(detectedTracks.length === 0 ? 'No playable audio tracks detected in this file.' : '');
-      transcodeOffsetRef.current = 0;
-
-      socketRef.current?.emit('audio-tracks-updated', {
-        audioTracks: detectedTracks,
-        selectedAudioTrack: 0
-      });
-
-      const token = localStorage.getItem('wt_token');
-      if (videoRef.current) {
-        videoRef.current.srcObject = null;
-        videoRef.current.src = `${baseUrl}?start=0&audio=0&token=${encodeURIComponent(token)}`;
-        videoRef.current.load();
-      }
-      setTranscodeProgress(null);
-
-      if (participants.guest?.connected) {
-        setTimeout(() => {
-          startHostWebRTCStream(socketRef.current);
-        }, 600);
-      }
-    } catch (err) {
-      setTranscodeProgress(null);
-      setVideoError(err.response?.data?.error || 'Live FFmpeg transcode failed. Please use an MP4 (H.264) or WebM file.');
+    const token = localStorage.getItem('wt_token') || '';
+    const copyHevcFlag = allowHevcCopyRef.current ? 1 : 0;
+    if (canPlayHandlerRef.current) {
+      video.removeEventListener('canplay', canPlayHandlerRef.current);
+      canPlayHandlerRef.current = null;
     }
-  }, [roomId, participants.guest?.connected, startHostWebRTCStream]);
 
-  // Host selects local movie file (NEVER uploaded to server unless codec fallback is needed)
+    video.srcObject = null;
+    video.src = `${baseUrl}?start=${cleanStart}&audio=${audioIdx}&copyHevc=${copyHevcFlag}&token=${encodeURIComponent(token)}`;
+    video.load();
+
+    const onReady = () => {
+      canPlayHandlerRef.current = null;
+      setTranscodeStatus(null);
+      if (autoPlayAfterLoad) {
+        resumeAudioContext(audioRoutingRef);
+        video.play().catch(() => {});
+      }
+    };
+    canPlayHandlerRef.current = onReady;
+    video.addEventListener('canplay', onReady, { once: true });
+  }, []);
+
+  useEffect(() => {
+    startTranscodeStreamRef.current = startTranscodeStream;
+  }, [startTranscodeStream]);
+
+  // Host selects local movie file -> Zero-Disk fast header probe -> Native Play or Live Stream
   const handleSelectLocalMovie = async (e) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file || role !== 'host') return;
 
+    bridgeClientRef.current?.abortAll();
     if (localObjectUrlRef.current) {
       URL.revokeObjectURL(localObjectUrlRef.current);
+      localObjectUrlRef.current = null;
     }
 
     selectedFileRef.current = file;
-    transcodeStartedRef.current = false;
+    transcodeFallbackActiveRef.current = false;
+    hevcRetriedRef.current = false;
+    allowHevcCopyRef.current = false;
     transcodeOffsetRef.current = 0;
     selectedAudioTrackRef.current = 0;
     setAudioTracks([]);
     setSelectedAudioTrack(0);
     setAudioError('');
+    setSubtitleTracks([]);
+    setSelectedSubtitleTrack(null);
     setTranscodeBaseUrl(null);
     transcodeBaseUrlRef.current = null;
-    setTranscodeProgress(null);
+    streamBaseUrlRef.current = null;
+    setTranscodeStatus('Inspecting movie codecs & audio tracks...');
     setVideoError('');
-
-    const objectUrl = URL.createObjectURL(file);
-    localObjectUrlRef.current = objectUrl;
     movieSelectedRef.current = true;
-
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-      videoRef.current.src = objectUrl;
-      videoRef.current.load();
-    }
 
     const meta = await extractVideoMetadata(file);
     setMovieMeta(meta);
@@ -682,22 +982,83 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
     setCurrentTime(0);
     setIsPlaying(false);
 
-    socketRef.current?.emit('movie-selected', { roomId, movieMeta: meta });
+    try {
+      // Ensure signaling socket is connected so Source Bridge can stream file ranges
+      if (!socketRef.current?.connected) {
+        await new Promise((resolve) => {
+          const sock = socketRef.current;
+          if (!sock) return resolve();
+          const timer = setTimeout(resolve, 2500);
+          sock.once('connect', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
 
-    // Auto-transcode MKVs on localhost or self-hosted tunnels (not Render free tier) for multi-audio & H.265 support
-    const isRenderCloud = window.location.hostname.endsWith('.onrender.com');
-    const isMkvOrUnsupportedContainer = /\.(mkv|avi|wmv|flv|ts)$/i.test(file.name);
-    if (!isRenderCloud && isMkvOrUnsupportedContainer) {
-      startLiveTranscodeFallback();
-      return;
-    }
+      const regRes = await api.post(`/rooms/${roomId}/bridge/register`, {
+        fileName: file.name,
+        fileSize: file.size,
+        mimeType: file.type,
+        socketId: socketRef.current?.id || null
+      });
 
-    // If friend is already in room, immediately establish P2P stream
-    if (participants.guest?.connected) {
-      // Wait briefly for video element to load metadata before capturing stream
-      setTimeout(() => {
-        startHostWebRTCStream(socketRef.current);
-      }, 400);
+      const data = regRes.data;
+      bridgeClientRef.current?.setBridgeId(data.bridgeId);
+      streamBaseUrlRef.current = resolveApiUrl(data.streamUrl);
+
+      const finalMeta = {
+        ...meta,
+        duration: meta.duration > 0 ? meta.duration : data.duration || 0
+      };
+      setMovieMeta(finalMeta);
+      setDuration(finalMeta.duration);
+      socketRef.current?.emit('movie-selected', { movieMeta: finalMeta });
+
+      const tracks = data.audioTracks || [];
+      const subs = data.subtitleTracks || [];
+      const defaultIdx = Math.max(0, tracks.findIndex((t) => t.isDefault));
+
+      setAudioTracks(tracks);
+      setSelectedAudioTrack(defaultIdx);
+      selectedAudioTrackRef.current = defaultIdx;
+      setSubtitleTracks(subs);
+      setAudioError(tracks.length === 0 ? 'No audio tracks detected in this file.' : '');
+
+      socketRef.current?.emit('audio-tracks-updated', {
+        audioTracks: tracks,
+        selectedAudioTrack: defaultIdx,
+        subtitleTracks: subs
+      });
+
+      // Decide Native Direct P2P vs Zero-Disk Live Remux/Transcode
+      if (data.browserPlayable && defaultIdx === 0) {
+        setTranscodeStatus(null);
+        const objectUrl = URL.createObjectURL(file);
+        localObjectUrlRef.current = objectUrl;
+        if (videoRef.current) {
+          videoRef.current.srcObject = null;
+          videoRef.current.src = objectUrl;
+          videoRef.current.load();
+        }
+      } else {
+        allowHevcCopyRef.current = data.videoCodec === 'hevc' && supportsNativeHevc();
+        startTranscodeStream(0, defaultIdx, false);
+      }
+    } catch (err) {
+      // Fallback to direct local blob play if probe endpoint failed
+      setTranscodeStatus(null);
+      socketRef.current?.emit('movie-selected', { movieMeta: meta });
+      const objectUrl = URL.createObjectURL(file);
+      localObjectUrlRef.current = objectUrl;
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+        videoRef.current.src = objectUrl;
+        videoRef.current.load();
+      }
+      if (err?.response?.data?.error) {
+        showToast(err.response.data.error);
+      }
     }
   };
 
@@ -707,17 +1068,26 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
     if (!video || !movieMeta) return;
 
     if (role === 'host') {
+      const liveTime = transcodeOffsetRef.current + video.currentTime;
       if (video.paused) {
-        await video.play();
+        pausedForPeerBufferRef.current = false;
+        setPausedForPartner(false);
+        resumeAudioContext(audioRoutingRef);
+        try {
+          await video.play();
+        } catch {
+          video.muted = true;
+          setMuted(true);
+          await video.play().catch(() => {});
+        }
         setIsPlaying(true);
         socketRef.current?.emit('sync-playback', {
           action: 'play',
           isPlaying: true,
-          currentTime: video.currentTime,
+          currentTime: liveTime,
           playbackRate: video.playbackRate
         });
-        // Ensure WebRTC stream is active if guest is connected
-        if (participants.guest?.connected && streamStatus !== 'streaming') {
+        if (participantsRef.current.guest?.connected && streamStatus !== 'streaming') {
           startHostWebRTCStream(socketRef.current);
         }
       } else {
@@ -726,12 +1096,11 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
         socketRef.current?.emit('sync-playback', {
           action: 'pause',
           isPlaying: false,
-          currentTime: video.currentTime,
+          currentTime: liveTime,
           playbackRate: video.playbackRate
         });
       }
     } else {
-      // Guest requests host to play/pause
       const nextPlaying = !isPlaying;
       setIsPlaying(nextPlaying);
       if (nextPlaying) video.play().catch(() => {});
@@ -750,7 +1119,7 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
     if (!movieMeta) return;
     setCurrentTime(targetTime);
     if (role === 'host' && videoRef.current) {
-      if (transcodeBaseUrl) {
+      if (transcodeBaseUrlRef.current) {
         const video = videoRef.current;
         const relTime = targetTime - transcodeOffsetRef.current;
         const buf = video.buffered;
@@ -761,25 +1130,11 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
             break;
           }
         }
-
-        if (isBuffered) {
+        if (isBuffered && relTime >= 0) {
           video.currentTime = relTime;
         } else {
-          const startSec = Math.max(0, Math.floor(targetTime));
-          const shouldPlay = !video.paused || isPlaying;
-          transcodeOffsetRef.current = startSec;
-          const token = localStorage.getItem('wt_token');
-          video.src = `${transcodeBaseUrl}?start=${startSec}&audio=${selectedAudioTrackRef.current}&token=${encodeURIComponent(token)}`;
-          video.load();
-          if (shouldPlay) {
-            video.addEventListener(
-              'canplay',
-              () => {
-                video.play().catch(() => {});
-              },
-              { once: true }
-            );
-          }
+          const shouldPlay = !video.paused || isPlayingRef.current;
+          startTranscodeStream(targetTime, selectedAudioTrackRef.current, shouldPlay);
         }
       } else {
         videoRef.current.currentTime = targetTime;
@@ -787,7 +1142,7 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
     }
     socketRef.current?.emit('sync-playback', {
       action: 'seek',
-      isPlaying,
+      isPlaying: isPlayingRef.current,
       currentTime: targetTime,
       playbackRate
     });
@@ -805,18 +1160,64 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
     selectedAudioTrackRef.current = trackIndex;
     socketRef.current?.emit('change-audio-track', { trackIndex });
 
-    if (role === 'host' && transcodeBaseUrl && videoRef.current) {
+    if (role === 'host' && streamBaseUrlRef.current && videoRef.current) {
       const resumeSec = Math.max(0, Math.floor(transcodeOffsetRef.current + videoRef.current.currentTime));
-      const wasPlaying = !videoRef.current.paused;
-      transcodeOffsetRef.current = resumeSec;
-      const token = localStorage.getItem('wt_token');
-
-      videoRef.current.src = `${transcodeBaseUrl}?start=${resumeSec}&audio=${trackIndex}&token=${encodeURIComponent(token)}`;
-      videoRef.current.load();
-      if (wasPlaying) {
-        videoRef.current.play().catch(() => {});
-      }
+      const wasPlaying = !videoRef.current.paused || isPlayingRef.current;
+      startTranscodeStream(resumeSec, trackIndex, wasPlaying);
     }
+  };
+
+  const handleSelectEmbeddedSubtitle = async (subTrack) => {
+    if (!subTrack) return;
+    setSubtitleLoading(true);
+    try {
+      const token = localStorage.getItem('wt_token') || '';
+      const res = await api.get(`/rooms/${roomId}/subtitle/${subTrack.index}`, {
+        params: { token },
+        responseType: 'text'
+      });
+      if (subtitleObjectUrlRef.current) URL.revokeObjectURL(subtitleObjectUrlRef.current);
+      const blob = new Blob([res.data], { type: 'text/vtt' });
+      const url = URL.createObjectURL(blob);
+      subtitleObjectUrlRef.current = url;
+      setSubtitleUrl(url);
+      setSelectedSubtitleTrack({ type: 'embedded', index: subTrack.index, label: subTrack.language });
+      showToast(`Loaded ${subTrack.language} subtitles`);
+    } catch {
+      showToast('Could not extract embedded subtitle track');
+    } finally {
+      setSubtitleLoading(false);
+    }
+  };
+
+  const handleUploadSubtitleFile = (file) => {
+    if (!file) return;
+    if (subtitleObjectUrlRef.current) URL.revokeObjectURL(subtitleObjectUrlRef.current);
+
+    if (file.name.toLowerCase().endsWith('.srt')) {
+      file.text().then((srt) => {
+        const vtt = 'WEBVTT\n\n' + srt.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
+        const blob = new Blob([vtt], { type: 'text/vtt' });
+        const url = URL.createObjectURL(blob);
+        subtitleObjectUrlRef.current = url;
+        setSubtitleUrl(url);
+        setSelectedSubtitleTrack({ type: 'file', label: file.name });
+      });
+    } else {
+      const url = URL.createObjectURL(file);
+      subtitleObjectUrlRef.current = url;
+      setSubtitleUrl(url);
+      setSelectedSubtitleTrack({ type: 'file', label: file.name });
+    }
+  };
+
+  const handleClearSubtitles = () => {
+    if (subtitleObjectUrlRef.current) {
+      URL.revokeObjectURL(subtitleObjectUrlRef.current);
+      subtitleObjectUrlRef.current = null;
+    }
+    setSubtitleUrl(null);
+    setSelectedSubtitleTrack(null);
   };
 
   const handleSkip = (delta) => {
@@ -825,21 +1226,49 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
       role === 'host' && videoRef.current
         ? transcodeOffsetRef.current + videoRef.current.currentTime
         : currentTime;
-    const nextTime = Math.max(0, Math.min(maxDur, liveTime + delta));
+    const nextTime = maxDur > 0 ? Math.max(0, Math.min(maxDur, liveTime + delta)) : Math.max(0, liveTime + delta);
     handleSeek(nextTime);
   };
 
   const handleRateChange = (nextRate) => {
     setPlaybackRate(nextRate);
-    if (videoRef.current) {
+    const liveTime =
+      role === 'host' && videoRef.current
+        ? transcodeOffsetRef.current + videoRef.current.currentTime
+        : currentTime;
+    if (role === 'host' && videoRef.current) {
       videoRef.current.playbackRate = nextRate;
     }
     socketRef.current?.emit('sync-playback', {
       action: 'rate',
-      isPlaying,
-      currentTime,
+      isPlaying: isPlayingRef.current,
+      currentTime: liveTime,
       playbackRate: nextRate
     });
+  };
+
+  const handleVolumeChange = (val) => {
+    setVolume(val);
+    const nextMuted = val === 0;
+    setMuted(nextMuted);
+    if (role === 'host' && setLocalAudioGain(audioRoutingRef, val, nextMuted)) {
+      return;
+    }
+    if (videoRef.current) {
+      videoRef.current.volume = val;
+      videoRef.current.muted = nextMuted;
+    }
+  };
+
+  const handleToggleMute = () => {
+    const nextMuted = !muted;
+    setMuted(nextMuted);
+    if (role === 'host' && setLocalAudioGain(audioRoutingRef, volume, nextMuted)) {
+      return;
+    }
+    if (videoRef.current) {
+      videoRef.current.muted = nextMuted;
+    }
   };
 
   const handleCopyInvite = () => {
@@ -850,22 +1279,54 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
     setTimeout(() => setCopied(false), 2500);
   };
 
+  const handleResetInvite = async () => {
+    if (role !== 'host') return;
+    try {
+      const res = await api.post(`/rooms/${roomId}/reset-invite`);
+      const nextToken = res.data.invite_token;
+      setRoomInfo((prev) => (prev ? { ...prev, invite_token: nextToken } : prev));
+      socketRef.current?.emit('invite-reset');
+      const link = `${window.location.origin}/room/${roomId}?token=${nextToken}`;
+      navigator.clipboard.writeText(link);
+      showToast('Invite link rotated & copied to clipboard');
+    } catch {
+      showToast('Failed to reset invite link');
+    }
+  };
+
   const handleCloseOrLeave = async () => {
-    if (movieMeta) {
+    if (movieMeta && !hasSavedSessionRef.current && currentTimeRef.current >= 5) {
+      hasSavedSessionRef.current = true;
       const partnerName = role === 'host' ? participants.guest?.username : participants.host?.username;
       await api
         .post(`/rooms/${roomId}/session`, {
           partner_name: partnerName || 'Friend',
           movie_title: movieMeta.title,
-          duration_watched: currentTime
+          duration_watched: currentTimeRef.current
         })
         .catch(() => {});
     }
 
+    bridgeClientRef.current?.abortAll();
     if (role === 'host') {
       socketRef.current?.emit('close-room');
     }
     onExitRoom();
+  };
+
+  const handleResumeFromBufferWait = () => {
+    if (role !== 'host' || !videoRef.current) return;
+    pausedForPeerBufferRef.current = false;
+    setPausedForPartner(false);
+    resumeAudioContext(audioRoutingRef);
+    videoRef.current.play().catch(() => {});
+    setIsPlaying(true);
+    socketRef.current?.emit('sync-playback', {
+      action: 'play',
+      isPlaying: true,
+      currentTime: transcodeOffsetRef.current + videoRef.current.currentTime,
+      playbackRate: videoRef.current.playbackRate
+    });
   };
 
   if (roomError) {
@@ -889,7 +1350,7 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
 
   return (
     <div className="min-h-screen bg-[#09090f]">
-      <Navbar onNavigateHome={onExitRoom} />
+      <Navbar onNavigateHome={handleCloseOrLeave} />
 
       {toastMsg && (
         <div className="fixed bottom-5 left-1/2 z-50 -translate-x-1/2 rounded-full border border-purple-500/40 bg-[#141422]/95 px-4 py-2 text-xs font-medium text-purple-200 shadow-xl backdrop-blur-md">
@@ -900,7 +1361,7 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
       <main className="mx-auto max-w-[1600px] px-4 py-4 sm:px-6">
         {/* Top Room Bar */}
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/10 bg-white/[0.03] px-4 py-3">
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <div>
               <div className="flex items-center gap-2">
                 <h1 className="text-base font-bold text-white sm:text-lg">
@@ -913,17 +1374,27 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
             </div>
 
             {role === 'host' && (
-              <button
-                onClick={handleCopyInvite}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-purple-500/40 bg-purple-600/20 px-3 py-1.5 text-xs font-semibold text-purple-200 transition hover:bg-purple-600/30"
-              >
-                {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                {copied ? 'Link Copied!' : 'Copy Invite Link'}
-              </button>
+              <>
+                <button
+                  onClick={handleCopyInvite}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-purple-500/40 bg-purple-600/20 px-3 py-1.5 text-xs font-semibold text-purple-200 transition hover:bg-purple-600/30"
+                >
+                  {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copied ? 'Link Copied!' : 'Copy Invite Link'}
+                </button>
+                <button
+                  onClick={handleResetInvite}
+                  title="Generate a fresh invite link and disconnect any current guest"
+                  className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-white/10 hover:text-white"
+                >
+                  <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />
+                  <span className="hidden sm:inline">Reset Invite</span>
+                </button>
+              </>
             )}
           </div>
 
-          {/* Connection Status Pills */}
+          {/* Connection & Stream Controls */}
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span
               className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium ${
@@ -955,7 +1426,7 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
 
             {streamStats && (
               <span
-                className="hidden items-center gap-1.5 rounded-full border border-white/10 bg-white/5 px-2.5 py-1 font-mono text-[11px] text-zinc-300 md:inline-flex"
+                className="hidden items-center gap-1.5 rounded-full border border-white/10 bg-white/5 px-2.5 py-1 font-mono text-[11px] text-zinc-300 xl:inline-flex"
                 title="Live WebRTC Telemetry"
               >
                 <Activity className="h-3 w-3 text-purple-400" />
@@ -964,17 +1435,51 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
               </span>
             )}
 
+            {role === 'host' && (
+              <label
+                className="hidden cursor-pointer items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-medium text-zinc-300 hover:bg-white/10 sm:inline-flex"
+                title="Automatically pause playback when your friend buffers"
+              >
+                <input
+                  type="checkbox"
+                  checked={autoPauseOnBuffer}
+                  onChange={(e) => setAutoPauseOnBuffer(e.target.checked)}
+                  className="accent-purple-500"
+                />
+                <PauseCircle className="h-3 w-3 text-purple-400" />
+                Auto-Wait
+              </label>
+            )}
+
             {role === 'host' && streamStatus === 'streaming' && (
               <select
                 value={streamQuality}
                 onChange={(e) => handleStreamQualityChange(e.target.value)}
                 className="rounded-xl border border-white/10 bg-[#141422] px-2.5 py-1 text-xs font-medium text-zinc-200 outline-none focus:border-purple-500"
-                title="Adaptive Stream Quality"
+                title="Stream Quality Preset"
               >
-                <option value="high">Quality: HD (8 Mbps)</option>
-                <option value="medium">Quality: Balanced (3.5 Mbps)</option>
-                <option value="low">Quality: Data Saver (1.2 Mbps)</option>
+                <option value="auto">Auto ({QUALITY_TIERS[activeTier]?.label.split(' ')[0]})</option>
+                <option value="high">HD (8 Mbps)</option>
+                <option value="medium">Balanced (3 Mbps)</option>
+                <option value="low">Smooth (1.5 Mbps)</option>
+                <option value="saver">Data Saver (750 kbps)</option>
               </select>
+            )}
+
+            {role === 'guest' && movieMeta && (
+              <button
+                type="button"
+                onClick={() => {
+                  socketRef.current?.emit('request-quality-stepdown');
+                  socketRef.current?.emit('request-stream-recovery', { reason: 'manual-resync' });
+                  showToast('Refreshing stream & optimizing quality...');
+                }}
+                className="inline-flex items-center gap-1 rounded-xl border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-200 transition hover:bg-amber-500/20"
+                title="Resync stream and lower bitrate if buffering"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Fix Buffer</span>
+              </button>
             )}
 
             <button
@@ -989,7 +1494,7 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
 
         {/* Main Grid: Video Left + Chat Right */}
         <div className="grid gap-4 lg:grid-cols-12">
-          <div className="space-y-4 lg:col-span-9">
+          <div className={`space-y-4 ${theaterMode ? 'lg:col-span-12' : 'lg:col-span-9'}`}>
             <VideoPlayer
               videoRef={videoRef}
               isHost={role === 'host'}
@@ -998,64 +1503,84 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
               currentTime={currentTime}
               duration={duration}
               playbackRate={playbackRate}
+              volume={volume}
+              muted={muted}
               isBuffering={isBuffering}
               peerBuffering={peerBuffering}
+              pausedForPartner={pausedForPartner}
+              onResumeFromBufferWait={handleResumeFromBufferWait}
               videoError={videoError}
-              transcodeProgress={transcodeProgress}
+              transcodeStatus={transcodeStatus}
               reactions={reactions}
               audioTracks={audioTracks}
               selectedAudioTrack={selectedAudioTrack}
               audioError={audioError}
+              subtitleTracks={subtitleTracks}
+              selectedSubtitleTrack={selectedSubtitleTrack}
+              subtitleUrl={subtitleUrl}
+              subtitleLoading={subtitleLoading}
+              theaterMode={theaterMode}
+              isCrossOriginStream={Boolean(transcodeBaseUrl)}
+              onToggleTheaterMode={() => setTheaterMode((t) => !t)}
               onSelectAudioTrack={handleSelectAudioTrack}
+              onSelectEmbeddedSubtitle={handleSelectEmbeddedSubtitle}
+              onUploadSubtitleFile={handleUploadSubtitleFile}
+              onClearSubtitles={handleClearSubtitles}
               onSendReaction={(emoji) => socketRef.current?.emit('video-reaction', { emoji })}
               onPlayPause={handlePlayPause}
               onSeek={handleSeek}
               onSkip={handleSkip}
               onRateChange={handleRateChange}
+              onVolumeChange={handleVolumeChange}
+              onToggleMute={handleToggleMute}
               onLocalTimeUpdate={() => {
                 if (role === 'host' && videoRef.current) {
                   setCurrentTime(transcodeOffsetRef.current + videoRef.current.currentTime);
                 }
               }}
               onLoadedMetadata={() => {
-                if (videoRef.current) {
-                  if (
-                    !transcodeStartedRef.current &&
-                    isFinite(videoRef.current.duration) &&
-                    videoRef.current.duration > 0
-                  ) {
-                    setDuration(videoRef.current.duration);
-                  }
-                  // Only trigger transcode fallback if videoWidth is 0 AND it's not an already-playing MP4/WebM
-                  if (
-                    videoRef.current.videoWidth === 0 &&
-                    videoRef.current.readyState >= 1 &&
-                    !transcodeStartedRef.current &&
-                    !/\.(mp4|webm)$/i.test(selectedFileRef.current?.name || '')
-                  ) {
-                    startLiveTranscodeFallback();
+                if (role !== 'host' || !videoRef.current) return;
+                const v = videoRef.current;
+                if (!transcodeFallbackActiveRef.current && isFinite(v.duration) && v.duration > 0) {
+                  setDuration(v.duration);
+                }
+                if (v.videoWidth === 0 && v.readyState >= 1) {
+                  if (!transcodeFallbackActiveRef.current && streamBaseUrlRef.current) {
+                    startTranscodeStream(0, selectedAudioTrackRef.current, false);
+                  } else if (transcodeFallbackActiveRef.current && allowHevcCopyRef.current && !hevcRetriedRef.current) {
+                    hevcRetriedRef.current = true;
+                    allowHevcCopyRef.current = false;
+                    startTranscodeStream(transcodeOffsetRef.current, selectedAudioTrackRef.current, isPlayingRef.current);
                   }
                 }
               }}
-              onBufferingChange={(buffering) => {
-                setIsBuffering(buffering);
-                socketRef.current?.emit('buffering-status', { buffering });
+              onCanPlay={() => {
+                setTranscodeStatus(null);
+                if (role === 'host' && participantsRef.current.guest?.connected) {
+                  startHostWebRTCStream(socketRef.current);
+                }
               }}
+              onBufferingChange={handleBufferingChange}
               onVideoError={() => {
-                if (!transcodeStartedRef.current) {
-                  startLiveTranscodeFallback();
+                if (role !== 'host') return;
+                if (!transcodeFallbackActiveRef.current && streamBaseUrlRef.current) {
+                  startTranscodeStream(0, selectedAudioTrackRef.current, false);
+                } else if (transcodeFallbackActiveRef.current && allowHevcCopyRef.current && !hevcRetriedRef.current) {
+                  hevcRetriedRef.current = true;
+                  allowHevcCopyRef.current = false;
+                  startTranscodeStream(transcodeOffsetRef.current, selectedAudioTrackRef.current, isPlayingRef.current);
                 } else {
+                  setTranscodeStatus(null);
                   setVideoError(
-                    'Your browser cannot decode this video format/codec (e.g. MKV or H.265/HEVC). Please select an MP4 (H.264) or WebM (VP8/VP9) file.'
+                    'This browser could not decode the video stream. Try an MP4 (H.264/AAC), WebM, or MKV file.'
                   );
                 }
               }}
               onFileSelect={handleSelectLocalMovie}
             />
 
-            {/* Bottom Info Cards: Movie Selector + Movie Info + Participants */}
+            {/* Bottom Info Cards: Movie Selector + Participants */}
             <div className="grid gap-4 md:grid-cols-2">
-              {/* Movie Info & Host File Picker */}
               <div className="glass-panel flex items-center justify-between gap-4 rounded-2xl p-4">
                 <div className="flex min-w-0 items-center gap-3.5">
                   {movieMeta?.thumbnail ? (
@@ -1076,14 +1601,19 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
                     {movieMeta ? (
                       <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-zinc-400">
                         <span className="inline-flex items-center gap-1">
-                          <Clock className="h-3 w-3" /> {formatTime(movieMeta.duration)}
+                          <Clock className="h-3 w-3" /> {formatTime(duration || movieMeta.duration)}
                         </span>
                         <span className="inline-flex items-center gap-1">
                           <HardDrive className="h-3 w-3" /> {formatBytes(movieMeta.size)}
                         </span>
+                        {transcodeBaseUrl && (
+                          <span className="rounded bg-purple-500/20 px-1.5 py-0.5 text-[10px] font-medium text-purple-300">
+                            Live Stream (0 MB Disk)
+                          </span>
+                        )}
                       </div>
                     ) : (
-                      <p className="mt-0.5 text-xs text-zinc-500">Supports MP4 & WebM</p>
+                      <p className="mt-0.5 text-xs text-zinc-500">Supports MP4, MKV, WebM, MOV, AVI</p>
                     )}
                   </div>
                 </div>
@@ -1104,7 +1634,6 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
                 )}
               </div>
 
-              {/* Participant Status Card */}
               <div className="glass-panel rounded-2xl p-4">
                 <div className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-400">
                   <Users className="h-3.5 w-3.5 text-purple-400" /> Participants (Max 2)
@@ -1120,11 +1649,11 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
                     >
                       <div className="relative">
                         <img
-                          src={
-                            slot.data?.avatar_url ||
-                            `https://api.dicebear.com/7.x/avataaars/svg?seed=${slot.label}`
-                          }
+                          src={resolveAssetUrl(slot.data?.avatar_url, slot.label)}
                           alt={slot.label}
+                          onError={(e) => {
+                            e.currentTarget.src = `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(slot.label)}`;
+                          }}
                           className={`h-8 w-8 rounded-full object-cover ${
                             slot.data ? 'opacity-100' : 'opacity-30 grayscale'
                           }`}
@@ -1156,10 +1685,13 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
           </div>
 
           {/* Right Chat Panel */}
-          <div className="lg:col-span-3">
+          <div className={theaterMode ? 'lg:col-span-12' : 'lg:col-span-3'}>
             <ChatPanel
               messages={messages}
               currentUserId={user?.id}
+              typingUser={typingUser}
+              isTheaterMode={theaterMode}
+              onTypingChange={(typing) => socketRef.current?.emit('chat-typing', { typing })}
               onSendMessage={(msg) => socketRef.current?.emit('chat-message', { message: msg })}
             />
           </div>

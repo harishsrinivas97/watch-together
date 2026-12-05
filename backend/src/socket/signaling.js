@@ -2,9 +2,12 @@ const { v4: uuidv4 } = require('uuid');
 const { verifyToken } = require('../middleware/auth');
 const { getPool, isMemoryMode, memoryStore } = require('../config/db');
 const { cleanupRoomTranscode } = require('../routes/transcode');
+const { setBridgeIO, updateBridgeSocket } = require('../utils/sourceBridge');
+const { setActiveRoomsRef } = require('../routes/rooms');
 
 // Active in-memory room state for real-time signaling, sync & presence
 const activeRooms = new Map();
+const hostCleanupTimers = new Map(); // roomId -> Timeout
 
 function getOrInitActiveRoom(roomId) {
   if (!activeRooms.has(roomId)) {
@@ -14,6 +17,7 @@ function getOrInitActiveRoom(roomId) {
       movieMeta: null, // { title, duration, size, type, thumbnail } — NO local file path!
       audioTracks: [],
       selectedAudioTrack: 0,
+      subtitleTracks: [],
       playbackState: {
         isPlaying: false,
         currentTime: 0,
@@ -49,7 +53,41 @@ async function updateRoomInDB(roomId, fields) {
   await pool.query(`UPDATE rooms SET ${setClause} WHERE id = ?`, values);
 }
 
+async function recordWatchSession({ roomId, userId, partnerName, movieTitle, durationWatched }) {
+  if (!userId || !movieTitle || durationWatched < 5) return;
+  const id = uuidv4();
+  const cleanTitle = String(movieTitle).slice(0, 255);
+  const cleanPartner = String(partnerName || 'Friend').slice(0, 50);
+  const cleanDur = Math.max(0, Number(durationWatched || 0));
+
+  if (isMemoryMode()) {
+    memoryStore.sessions.push({
+      id,
+      room_id: roomId,
+      user_id: userId,
+      partner_name: cleanPartner,
+      movie_title: cleanTitle,
+      duration_watched: cleanDur,
+      watched_at: new Date()
+    });
+    return;
+  }
+
+  try {
+    const pool = getPool();
+    await pool.query(
+      'INSERT INTO watch_sessions (id, room_id, user_id, partner_name, movie_title, duration_watched) VALUES (?, ?, ?, ?, ?, ?)',
+      [id, roomId, userId, cleanPartner, cleanTitle, cleanDur]
+    );
+  } catch (err) {
+    console.error('Auto-record watch session error:', err.message);
+  }
+}
+
 function setupSocketIO(io) {
+  setBridgeIO(io);
+  setActiveRoomsRef(activeRooms);
+
   // Authenticate socket connections via JWT
   io.use((socket, next) => {
     const token = socket.handshake.auth?.token;
@@ -71,7 +109,7 @@ function setupSocketIO(io) {
     // Join a private movie room (max 2 participants enforced)
     socket.on('join-room', async ({ roomId, inviteToken }, callback) => {
       try {
-        const normalizedId = (roomId || '').toUpperCase();
+        const normalizedId = String(roomId || '').toUpperCase();
         const dbRoom = await fetchRoomFromDB(normalizedId);
 
         if (!dbRoom) {
@@ -83,7 +121,7 @@ function setupSocketIO(io) {
 
         const isHost = dbRoom.host_id === socket.user.id;
         const isExistingGuest = dbRoom.guest_id === socket.user.id;
-        const hasValidToken = inviteToken && inviteToken === dbRoom.invite_token;
+        const hasValidToken = Boolean(inviteToken && inviteToken === dbRoom.invite_token);
 
         if (!isHost && !isExistingGuest && !hasValidToken) {
           return callback?.({ error: 'Invalid invitation link or unauthorized access' });
@@ -91,13 +129,23 @@ function setupSocketIO(io) {
 
         const roomState = getOrInitActiveRoom(normalizedId);
 
-        // Enforce 2-participant limit
+        // Enforce max 2 active participants; allow valid invite holder if no guest is currently connected
         if (!isHost) {
-          if (dbRoom.guest_id && dbRoom.guest_id !== socket.user.id) {
+          if (roomState.guest && roomState.guest.connected && roomState.guest.userId !== socket.user.id) {
             return callback?.({ error: 'Room is full (only 2 participants allowed)' });
           }
-          if (roomState.guest && roomState.guest.connected && roomState.guest.userId !== socket.user.id) {
-            return callback?.({ error: 'Room already has an active friend' });
+          if (dbRoom.guest_id && dbRoom.guest_id !== socket.user.id && !hasValidToken) {
+            return callback?.({ error: 'Room is locked to another friend' });
+          }
+        }
+
+        // Disconnect stale tab socket if the same user rejoins from another tab
+        const existingSlot = isHost ? roomState.host : roomState.guest;
+        if (existingSlot?.connected && existingSlot.socketId && existingSlot.socketId !== socket.id) {
+          const oldSock = io.sockets.sockets.get(existingSlot.socketId);
+          if (oldSock) {
+            oldSock.emit('session-replaced', { reason: 'You opened this room in another tab.' });
+            oldSock.leave(normalizedId);
           }
         }
 
@@ -115,16 +163,21 @@ function setupSocketIO(io) {
 
         if (isHost) {
           roomState.host = participantInfo;
+          const pendingTimer = hostCleanupTimers.get(normalizedId);
+          if (pendingTimer) {
+            clearTimeout(pendingTimer);
+            hostCleanupTimers.delete(normalizedId);
+          }
+          updateBridgeSocket(normalizedId, socket.user.id, socket.id);
         } else {
           roomState.guest = participantInfo;
-          if (!dbRoom.guest_id) {
+          if (dbRoom.guest_id !== socket.user.id) {
             await updateRoomInDB(normalizedId, { guest_id: socket.user.id, status: 'active' });
           }
         }
 
         socket.join(normalizedId);
 
-        // Compute drift-compensated current time for automatic reconnection sync
         const elapsed = roomState.playbackState.isPlaying
           ? ((Date.now() - roomState.playbackState.updatedAt) / 1000) * roomState.playbackState.playbackRate
           : 0;
@@ -136,6 +189,7 @@ function setupSocketIO(io) {
         callback?.({
           ok: true,
           role: currentRole,
+          socketId: socket.id,
           participants: {
             host: roomState.host,
             guest: roomState.guest
@@ -143,17 +197,16 @@ function setupSocketIO(io) {
           movieMeta: roomState.movieMeta,
           audioTracks: roomState.audioTracks,
           selectedAudioTrack: roomState.selectedAudioTrack,
+          subtitleTracks: roomState.subtitleTracks,
           playbackState: syncedState,
           messages: roomState.messages.slice(-100)
         });
 
-        // Broadcast updated participant presence to the room
         io.to(normalizedId).emit('participants-updated', {
           host: roomState.host,
           guest: roomState.guest
         });
 
-        // Notify the other participant that peer joined / reconnected (triggers WebRTC handshake)
         socket.to(normalizedId).emit('peer-joined', {
           role: currentRole,
           user: participantInfo
@@ -165,7 +218,7 @@ function setupSocketIO(io) {
     });
 
     // Host publishes sanitized movie metadata (NO local file path)
-    socket.on('movie-selected', async ({ roomId, movieMeta }) => {
+    socket.on('movie-selected', async ({ movieMeta }) => {
       if (!currentRoomId || currentRole !== 'host') return;
       const roomState = activeRooms.get(currentRoomId);
       if (!roomState) return;
@@ -179,12 +232,18 @@ function setupSocketIO(io) {
       };
 
       roomState.movieMeta = safeMeta;
+      roomState.audioTracks = [];
+      roomState.subtitleTracks = [];
+      roomState.selectedAudioTrack = 0;
       roomState.playbackState = {
         isPlaying: false,
         currentTime: 0,
         playbackRate: 1,
         updatedAt: Date.now()
       };
+
+      if (roomState.guest) roomState.guest.buffering = false;
+      if (roomState.host) roomState.host.buffering = false;
 
       await updateRoomInDB(currentRoomId, {
         movie_title: safeMeta.title,
@@ -194,22 +253,32 @@ function setupSocketIO(io) {
       });
 
       io.to(currentRoomId).emit('movie-updated', safeMeta);
-    });
-
-    // Host publishes detected audio tracks for multi-audio files
-    socket.on('audio-tracks-updated', ({ audioTracks, selectedAudioTrack }) => {
-      if (!currentRoomId || currentRole !== 'host') return;
-      const roomState = activeRooms.get(currentRoomId);
-      if (!roomState) return;
-      roomState.audioTracks = Array.isArray(audioTracks) ? audioTracks : [];
-      roomState.selectedAudioTrack = Number(selectedAudioTrack || 0);
-      io.to(currentRoomId).emit('audio-tracks-updated', {
-        audioTracks: roomState.audioTracks,
-        selectedAudioTrack: roomState.selectedAudioTrack
+      io.to(currentRoomId).emit('participants-updated', {
+        host: roomState.host,
+        guest: roomState.guest
       });
     });
 
-    // Audio language switch request (host switches FFmpeg audio stream at current timestamp)
+    // Host publishes detected audio & embedded subtitle tracks
+    socket.on('audio-tracks-updated', ({ audioTracks, selectedAudioTrack, subtitleTracks }) => {
+      if (!currentRoomId || currentRole !== 'host') return;
+      const roomState = activeRooms.get(currentRoomId);
+      if (!roomState) return;
+
+      roomState.audioTracks = Array.isArray(audioTracks) ? audioTracks : [];
+      roomState.selectedAudioTrack = Number(selectedAudioTrack || 0);
+      if (Array.isArray(subtitleTracks)) {
+        roomState.subtitleTracks = subtitleTracks;
+      }
+
+      io.to(currentRoomId).emit('audio-tracks-updated', {
+        audioTracks: roomState.audioTracks,
+        selectedAudioTrack: roomState.selectedAudioTrack,
+        subtitleTracks: roomState.subtitleTracks
+      });
+    });
+
+    // Audio language switch request
     socket.on('change-audio-track', ({ trackIndex }) => {
       if (!currentRoomId) return;
       const roomState = activeRooms.get(currentRoomId);
@@ -242,7 +311,23 @@ function setupSocketIO(io) {
       socket.to(currentRoomId).emit('stream-requested', { fromRole: currentRole });
     });
 
-    // Real-time Playback Synchronization (Play, Pause, Seek, Rate, Heartbeat)
+    // Automatic partner buffering recovery signaling
+    socket.on('request-stream-recovery', ({ reason } = {}) => {
+      if (!currentRoomId) return;
+      socket.to(currentRoomId).emit('stream-recovery-requested', {
+        fromRole: currentRole,
+        reason: String(reason || 'buffering')
+      });
+    });
+
+    socket.on('request-quality-stepdown', () => {
+      if (!currentRoomId) return;
+      socket.to(currentRoomId).emit('quality-stepdown-requested', {
+        fromRole: currentRole
+      });
+    });
+
+    // Real-time Playback Synchronization (Play, Pause, Seek, Rate)
     socket.on('sync-playback', ({ action, currentTime, playbackRate, isPlaying }) => {
       if (!currentRoomId) return;
       const roomState = activeRooms.get(currentRoomId);
@@ -254,6 +339,16 @@ function setupSocketIO(io) {
         playbackRate: typeof playbackRate === 'number' ? playbackRate : roomState.playbackState.playbackRate,
         updatedAt: Date.now()
       };
+
+      // When paused, clear transient buffering badges so overlay doesn't stay stuck
+      if (roomState.playbackState.isPlaying === false) {
+        if (roomState.host) roomState.host.buffering = false;
+        if (roomState.guest) roomState.guest.buffering = false;
+        io.to(currentRoomId).emit('participants-updated', {
+          host: roomState.host,
+          guest: roomState.guest
+        });
+      }
 
       socket.to(currentRoomId).emit('sync-playback', {
         action,
@@ -270,9 +365,9 @@ function setupSocketIO(io) {
       if (!roomState) return;
 
       roomState.playbackState = {
-        isPlaying,
-        currentTime,
-        playbackRate,
+        isPlaying: Boolean(isPlaying),
+        currentTime: Number(currentTime || 0),
+        playbackRate: Number(playbackRate || 1),
         updatedAt: Date.now()
       };
 
@@ -297,7 +392,7 @@ function setupSocketIO(io) {
       });
     });
 
-    // Real-time Chat with sender name, avatar, timestamp, emoji support
+    // Real-time Chat
     socket.on('chat-message', async ({ message }) => {
       if (!currentRoomId || !message || !message.trim()) return;
       const roomState = activeRooms.get(currentRoomId);
@@ -333,6 +428,14 @@ function setupSocketIO(io) {
       io.to(currentRoomId).emit('chat-message', chatMsg);
     });
 
+    socket.on('chat-typing', ({ typing }) => {
+      if (!currentRoomId) return;
+      socket.to(currentRoomId).emit('chat-typing', {
+        username: socket.user.username,
+        typing: Boolean(typing)
+      });
+    });
+
     // Live floating emoji reactions over the video player
     socket.on('video-reaction', ({ emoji }) => {
       if (!currentRoomId || !emoji) return;
@@ -343,34 +446,92 @@ function setupSocketIO(io) {
       });
     });
 
-    // Host closes room -> ends session for both participants
+    // Host rotates invite / kicks current guest cleanly
+    socket.on('invite-reset', () => {
+      if (!currentRoomId || currentRole !== 'host') return;
+      const roomState = activeRooms.get(currentRoomId);
+      if (!roomState) return;
+      if (roomState.guest?.socketId) {
+        const guestSock = io.sockets.sockets.get(roomState.guest.socketId);
+        if (guestSock) {
+          guestSock.emit('room-closed', { reason: 'The host reset the room invite link.' });
+          guestSock.leave(currentRoomId);
+        }
+      }
+      roomState.guest = null;
+      io.to(currentRoomId).emit('participants-updated', {
+        host: roomState.host,
+        guest: null
+      });
+    });
+
+    // Host closes room -> persists session history for both users and cleans up bridge/ffmpeg
     socket.on('close-room', async () => {
       if (!currentRoomId || currentRole !== 'host') return;
+      const roomState = activeRooms.get(currentRoomId);
+
+      if (roomState?.movieMeta) {
+        const elapsed = roomState.playbackState.isPlaying
+          ? ((Date.now() - roomState.playbackState.updatedAt) / 1000) * roomState.playbackState.playbackRate
+          : 0;
+        const durationWatched = Math.max(0, roomState.playbackState.currentTime + elapsed);
+
+        if (roomState.guest?.userId) {
+          await recordWatchSession({
+            roomId: currentRoomId,
+            userId: roomState.guest.userId,
+            partnerName: roomState.host?.username || 'Host',
+            movieTitle: roomState.movieMeta.title,
+            durationWatched
+          });
+        }
+      }
+
+      const pendingTimer = hostCleanupTimers.get(currentRoomId);
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        hostCleanupTimers.delete(currentRoomId);
+      }
+
       await updateRoomInDB(currentRoomId, { status: 'closed', closed_at: new Date() });
       cleanupRoomTranscode(currentRoomId);
       io.to(currentRoomId).emit('room-closed', { reason: 'The host ended the movie session.' });
       activeRooms.delete(currentRoomId);
     });
 
-    // Handle disconnect (supports automatic reconnection without closing room)
+    // Handle disconnect (graceful reconnection window before cleaning up bridge/transcode)
     socket.on('disconnect', () => {
       if (!currentRoomId) return;
-      const roomState = activeRooms.get(currentRoomId);
+      const roomId = currentRoomId;
+      const role = currentRole;
+      const roomState = activeRooms.get(roomId);
       if (!roomState) return;
 
-      if (currentRole === 'host' && roomState.host?.socketId === socket.id) {
+      if (role === 'host' && roomState.host?.socketId === socket.id) {
         roomState.host.connected = false;
         roomState.host.buffering = false;
-      } else if (currentRole === 'guest' && roomState.guest?.socketId === socket.id) {
+
+        // If host doesn't return within 90 seconds, release FFmpeg & bridge memory
+        const existingTimer = hostCleanupTimers.get(roomId);
+        if (existingTimer) clearTimeout(existingTimer);
+        const timer = setTimeout(() => {
+          const latest = activeRooms.get(roomId);
+          if (!latest || !latest.host?.connected) {
+            cleanupRoomTranscode(roomId);
+          }
+          hostCleanupTimers.delete(roomId);
+        }, 90000);
+        hostCleanupTimers.set(roomId, timer);
+      } else if (role === 'guest' && roomState.guest?.socketId === socket.id) {
         roomState.guest.connected = false;
         roomState.guest.buffering = false;
       }
 
-      io.to(currentRoomId).emit('participants-updated', {
+      io.to(roomId).emit('participants-updated', {
         host: roomState.host,
         guest: roomState.guest
       });
-      socket.to(currentRoomId).emit('peer-disconnected', { role: currentRole });
+      socket.to(roomId).emit('peer-disconnected', { role });
     });
   });
 }

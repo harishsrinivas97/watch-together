@@ -1,14 +1,39 @@
 import { useState, useEffect } from 'react';
-import { PlusCircle, LogIn, Clock, Film, Sparkles } from 'lucide-react';
+import { PlusCircle, LogIn, Clock, Film, Sparkles, Radio, Trash2, ArrowRight } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { api, formatTime } from '../utils/api';
+import { api, getApiErrorMessage, formatTime } from '../utils/api';
 import Navbar from '../components/Navbar';
+
+function parseJoinInput(rawInput) {
+  const raw = rawInput.trim();
+  if (!raw) return null;
+
+  if (raw.startsWith('http://') || raw.startsWith('https://')) {
+    const url = new URL(raw);
+    const parts = url.pathname.split('/').filter(Boolean);
+    const rId = parts[parts.length - 1];
+    const token = url.searchParams.get('token') || '';
+    return rId ? { roomId: rId.toUpperCase(), inviteToken: token } : null;
+  }
+
+  // Support "/room/ABCD1234?token=..." or "ABCD1234?token=..."
+  const [pathPart, queryPart = ''] = raw.split('?');
+  const segments = pathPart.split('/').filter(Boolean);
+  const rId = segments[segments.length - 1];
+  if (!rId) return null;
+  const params = new URLSearchParams(queryPart);
+  return {
+    roomId: rId.toUpperCase(),
+    inviteToken: params.get('token') || ''
+  };
+}
 
 export default function DashboardPage({ onEnterRoom }) {
   const { user } = useAuth();
   const [roomName, setRoomName] = useState('Friday Movie Night');
   const [joinInput, setJoinInput] = useState('');
   const [sessions, setSessions] = useState([]);
+  const [activeRooms, setActiveRooms] = useState([]);
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState('');
 
@@ -16,6 +41,11 @@ export default function DashboardPage({ onEnterRoom }) {
     api
       .get('/rooms/history/recent')
       .then((res) => setSessions(res.data.sessions || []))
+      .catch(() => {});
+
+    api
+      .get('/rooms/my/list')
+      .then((res) => setActiveRooms(res.data.rooms || []))
       .catch(() => {});
   }, []);
 
@@ -28,7 +58,7 @@ export default function DashboardPage({ onEnterRoom }) {
       const { id, invite_token } = res.data.room;
       onEnterRoom(id, invite_token);
     } catch (err) {
-      setError(err.response?.data?.error || 'Could not create room');
+      setError(getApiErrorMessage(err, 'Could not create room'));
     } finally {
       setCreating(false);
     }
@@ -37,27 +67,33 @@ export default function DashboardPage({ onEnterRoom }) {
   const handleJoinRoom = (e) => {
     e.preventDefault();
     setError('');
-    const raw = joinInput.trim();
-    if (!raw) return;
-
-    // Support pasting full invitation URL or "ROOMID?token=..."
     try {
-      if (raw.startsWith('http')) {
-        const url = new URL(raw);
-        const parts = url.pathname.split('/').filter(Boolean);
-        const rId = parts[parts.length - 1];
-        const token = url.searchParams.get('token');
-        onEnterRoom(rId, token);
+      const parsed = parseJoinInput(joinInput);
+      if (!parsed) {
+        setError('Invalid room ID or invitation link');
         return;
       }
-      if (raw.includes('?token=')) {
-        const [rId, query] = raw.split('?token=');
-        onEnterRoom(rId.trim(), query.trim());
-        return;
-      }
-      onEnterRoom(raw.toUpperCase(), '');
+      onEnterRoom(parsed.roomId, parsed.inviteToken);
     } catch {
       setError('Invalid room ID or invitation link');
+    }
+  };
+
+  const handleCloseRoom = async (roomId) => {
+    try {
+      await api.delete(`/rooms/${roomId}`);
+      setActiveRooms((prev) => prev.filter((r) => r.id !== roomId));
+    } catch (err) {
+      setError(err.response?.data?.error || 'Failed to close room');
+    }
+  };
+
+  const handleDeleteSession = async (sessionId) => {
+    try {
+      await api.delete(`/rooms/history/${sessionId}`);
+      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+    } catch {
+      // Ignore transient delete error
     }
   };
 
@@ -146,6 +182,57 @@ export default function DashboardPage({ onEnterRoom }) {
           </form>
         </div>
 
+        {/* Active Rooms */}
+        {activeRooms.length > 0 && (
+          <section className="mt-10">
+            <div className="mb-4 flex items-center gap-2">
+              <Radio className="h-4 w-4 text-emerald-400" />
+              <h2 className="text-lg font-semibold text-white">Your Active Rooms</h2>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {activeRooms.map((r) => (
+                <div
+                  key={r.id}
+                  className="flex items-center justify-between gap-3 rounded-2xl border border-white/10 bg-white/[0.03] p-4"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <p className="truncate text-sm font-semibold text-white">{r.room_name}</p>
+                      <span className="rounded bg-purple-500/20 px-1.5 py-0.5 font-mono text-[10px] text-purple-300">
+                        #{r.id}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 truncate text-xs text-zinc-400">
+                      {r.is_host ? 'Host' : 'Guest'} • {r.movie_title || 'No movie selected yet'}
+                    </p>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onEnterRoom(r.id, r.invite_token || '')}
+                      className="inline-flex items-center gap-1 rounded-lg bg-purple-600/25 px-2.5 py-1.5 text-xs font-semibold text-purple-200 transition hover:bg-purple-600/40"
+                    >
+                      Rejoin <ArrowRight className="h-3 w-3" />
+                    </button>
+                    {r.is_host && (
+                      <button
+                        type="button"
+                        onClick={() => handleCloseRoom(r.id)}
+                        className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-red-500/15 hover:text-red-300"
+                        title="Close room"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
         {/* Recently Watched Sessions */}
         <section className="mt-10">
           <div className="mb-4 flex items-center gap-2">
@@ -162,17 +249,27 @@ export default function DashboardPage({ onEnterRoom }) {
               {sessions.map((s) => (
                 <div
                   key={s.id}
-                  className="flex items-center gap-3.5 rounded-2xl border border-white/10 bg-white/[0.03] p-4"
+                  className="group flex items-center justify-between gap-3 rounded-2xl border border-white/10 bg-white/[0.03] p-4"
                 >
-                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-purple-600/20 text-purple-400">
-                    <Film className="h-5 w-5" />
+                  <div className="flex min-w-0 items-center gap-3.5">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-purple-600/20 text-purple-400">
+                      <Film className="h-5 w-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-semibold text-white">{s.movie_title}</p>
+                      <p className="text-xs text-zinc-400">
+                        With {s.partner_name} • {formatTime(s.duration_watched)}
+                      </p>
+                    </div>
                   </div>
-                  <div className="min-w-0">
-                    <p className="truncate text-sm font-semibold text-white">{s.movie_title}</p>
-                    <p className="text-xs text-zinc-400">
-                      With {s.partner_name} • {formatTime(s.duration_watched)}
-                    </p>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteSession(s.id)}
+                    className="rounded-lg p-1.5 text-zinc-600 opacity-0 transition hover:bg-red-500/15 hover:text-red-300 group-hover:opacity-100"
+                    title="Remove from history"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
                 </div>
               ))}
             </div>

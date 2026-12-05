@@ -1,8 +1,19 @@
 const express = require('express');
-const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const { spawn } = require('child_process');
+const { authMiddleware, verifyToken } = require('../middleware/auth');
+const { getPool, isMemoryMode, memoryStore } = require('../config/db');
+const {
+  createBridge,
+  getBridge,
+  closeBridge,
+  resolveBridgeChunk,
+  failBridgeChunk,
+  serveBridgeStream
+} = require('../utils/sourceBridge');
+
 let ffmpegPath = 'ffmpeg';
 try {
   const installerPath = require('@ffmpeg-installer/ffmpeg').path;
@@ -12,16 +23,14 @@ try {
 } catch {
   ffmpegPath = 'ffmpeg';
 }
-const { authMiddleware, verifyToken } = require('../middleware/auth');
 
 const router = express.Router();
 
 const transcodeDir = path.join(__dirname, '../../uploads/transcode');
-fs.mkdirSync(transcodeDir, { recursive: true });
 
-// Track active source metadata, files, and ffmpeg processes per room
-const roomMediaInfo = new Map(); // roomId -> { filePath, videoCodec, audioTracks }
-const roomProcesses = new Map();
+// Track active media metadata and ffmpeg processes per room (0 bytes movie storage on disk)
+const roomMediaInfo = new Map(); // roomId -> { bridgeId, sourceUrl, duration, videoCodec, pixFmt, width, height, videoStreamIndex, audioTracks, subtitleTracks, cachedSubtitles }
+const roomProcesses = new Map(); // roomId -> ChildProcess
 
 const LANG_MAP = {
   tam: 'Tamil',
@@ -49,8 +58,18 @@ const LANG_MAP = {
   fre: 'French',
   fra: 'French',
   fr: 'French',
+  ger: 'German',
+  deu: 'German',
+  de: 'German',
+  chi: 'Chinese',
+  zho: 'Chinese',
+  zh: 'Chinese',
   und: 'Unknown'
 };
+
+const BROWSER_AUDIO_CODECS = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac', 'pcm_s16le', 'pcm_f32le', 'pcm_u8']);
+const BROWSER_VIDEO_CODECS = new Set(['h264', 'vp8', 'vp9', 'av1']);
+const TEXT_SUBTITLE_CODECS = new Set(['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_text']);
 
 function normalizeLanguage(code) {
   if (!code) return 'Unknown';
@@ -58,259 +77,553 @@ function normalizeLanguage(code) {
   return LANG_MAP[clean] || clean.charAt(0).toUpperCase() + clean.slice(1);
 }
 
+function parseDurationSeconds(stderr) {
+  const match = stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/i);
+  if (!match) return 0;
+  return Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+}
+
+function purgeTranscodeTempDir() {
+  try {
+    if (!fs.existsSync(transcodeDir)) return;
+    const entries = fs.readdirSync(transcodeDir);
+    for (const entry of entries) {
+      const fullPath = path.join(transcodeDir, entry);
+      try {
+        fs.rmSync(fullPath, { recursive: true, force: true });
+      } catch {
+        // Ignore locked temp files
+      }
+    }
+    if (entries.length > 0) {
+      console.log(`🧹 Cleaned ${entries.length} stale temporary file(s) from uploads/transcode`);
+    }
+  } catch {
+    // Ignore directory read errors
+  }
+}
+
+async function getRoomRecord(roomId) {
+  const key = String(roomId || '').toUpperCase();
+  if (isMemoryMode()) {
+    return memoryStore.rooms.get(key) || null;
+  }
+  const pool = getPool();
+  const [rows] = await pool.query('SELECT * FROM rooms WHERE id = ?', [key]);
+  return rows[0] || null;
+}
+
+async function verifyRoomParticipant(roomId, userId, { hostOnly = false } = {}) {
+  const room = await getRoomRecord(roomId);
+  if (!room || room.status === 'closed') return { ok: false, status: 404, error: 'Room not found or closed' };
+  const isHost = room.host_id === userId;
+  const isGuest = room.guest_id === userId;
+  if (hostOnly && !isHost) return { ok: false, status: 403, error: 'Only the host can perform this action' };
+  if (!isHost && !isGuest) return { ok: false, status: 403, error: 'Not a participant of this room' };
+  return { ok: true, room, isHost };
+}
+
 /**
- * Probes an MKV/MP4 file using ffmpeg -i stderr output to extract video codec
- * and all embedded audio tracks (index, language, codec, channels).
+ * Probes any video input (local path or internal HTTP byte-range bridge) via ffmpeg -i.
+ * Over the source bridge, FFmpeg reads only the container headers (~1-2 MB) in ~1 second.
  */
-function probeMediaInfo(filePath) {
+function probeMediaInfo(sourceInput) {
   return new Promise((resolve) => {
-    const ff = spawn(ffmpegPath, ['-i', filePath], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const isHttp = /^https?:\/\//i.test(sourceInput);
+    const args = [
+      ...(isHttp ? ['-rw_timeout', '20000000', '-seekable', '1'] : []),
+      '-i',
+      sourceInput
+    ];
+
+    const ff = spawn(ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = '';
+
+    const killTimer = setTimeout(() => {
+      if (!ff.killed) ff.kill('SIGKILL');
+    }, 25000);
+
     ff.stderr.on('data', (chunk) => {
-      stderr += chunk.toString();
+      if (stderr.length < 256 * 1024) {
+        stderr += chunk.toString();
+      }
     });
 
     ff.on('close', () => {
+      clearTimeout(killTimer);
+      const duration = parseDurationSeconds(stderr);
+      const lines = stderr.split(/\r?\n/);
+
       let videoCodec = 'unknown';
-      const videoMatch = stderr.match(/Stream #\d+:\d+(?:\([^)]*\))?:\s*Video:\s*([a-zA-Z0-9_]+)/i);
-      if (videoMatch) {
-        videoCodec = videoMatch[1].toLowerCase();
-      }
+      let pixFmt = 'yuv420p';
+      let width = 0;
+      let height = 0;
+      let videoStreamIndex = 0;
+      let foundMainVideo = false;
 
       const audioTracks = [];
-      const lines = stderr.split(/\r?\n/);
+      const subtitleTracks = [];
       let audioIdx = 0;
+      let subIdx = 0;
 
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
-        const audioMatch = line.match(/Stream #\d+:(\d+)(?:\(([^)]*)\))?:\s*Audio:\s*([^,\r\n]+)(?:,\s*([^,\r\n]+))?(?:,\s*([^,\r\n]+))?/i);
+
+        // Match video streams, skipping attached cover art (mjpeg/png/bmp) when main video exists
+        const videoMatch = line.match(
+          /^\s*Stream #\d+:(\d+)(?:\([^)]*\))?:\s*Video:\s*([a-zA-Z0-9_]+)(.*)$/i
+        );
+        if (videoMatch) {
+          const sIdx = Number(videoMatch[1]);
+          const codec = videoMatch[2].toLowerCase();
+          const rest = videoMatch[3] || '';
+          const isAttachedPic = /\(attached pic\)/i.test(line) || ['mjpeg', 'png', 'bmp', 'gif'].includes(codec);
+
+          if (!foundMainVideo && !isAttachedPic) {
+            foundMainVideo = true;
+            videoStreamIndex = sIdx;
+            videoCodec = codec;
+            const resMatch = rest.match(/,\s*(\d{2,5})x(\d{2,5})(?:[\s,]|$)/);
+            if (resMatch) {
+              width = Number(resMatch[1]);
+              height = Number(resMatch[2]);
+            }
+            const pixMatch = rest.match(/,\s*(yuv[a-z0-9]+|nv12|rgb[a-z0-9]+|gbrp[a-z0-9]*)/i);
+            if (pixMatch) {
+              pixFmt = pixMatch[1].toLowerCase();
+            }
+          }
+          continue;
+        }
+
+        // Match audio streams
+        const audioMatch = line.match(
+          /^\s*Stream #\d+:(\d+)(?:\(([^)]*)\))?:\s*Audio:\s*([^,\r\n]+)(?:,\s*([^,\r\n]+))?(?:,\s*([^,\r\n]+))?/i
+        );
         if (audioMatch) {
-          const langCode = audioMatch[2] || '';
+          let langCode = (audioMatch[2] || '').trim();
           const codec = (audioMatch[3] || '').trim().split(' ')[0].toLowerCase();
           const channels = (audioMatch[5] || '').trim();
+          const isDefault = /\(default\)/i.test(line);
           let title = '';
 
-          // Check following metadata lines for a custom track title
-          for (let j = i + 1; j < Math.min(i + 5, lines.length); j++) {
-            if (/^\s*Stream #/i.test(lines[j])) break;
+          for (let j = i + 1; j < Math.min(i + 7, lines.length); j++) {
+            if (/^\s*(Stream #|Chapter #)/i.test(lines[j])) break;
             const titleMatch = lines[j].match(/^\s*title\s*:\s*(.+)$/i);
-            if (titleMatch) {
-              title = titleMatch[1].trim();
-              break;
-            }
+            if (titleMatch && !title) title = titleMatch[1].trim();
+            const langMetaMatch = lines[j].match(/^\s*language\s*:\s*(.+)$/i);
+            if (langMetaMatch && !langCode) langCode = langMetaMatch[1].trim();
           }
 
           const language = normalizeLanguage(langCode);
-          const displayLabel =
-            language !== 'Unknown'
-              ? language
-              : title || `Track ${audioIdx + 1}`;
-
           audioTracks.push({
             index: audioIdx,
             streamIndex: Number(audioMatch[1]),
             langCode: langCode || 'und',
-            language: displayLabel,
+            language,
             title,
             codec,
-            channels
+            channels,
+            isDefault
           });
           audioIdx++;
+          continue;
+        }
+
+        // Match subtitle streams
+        const subMatch = line.match(
+          /^\s*Stream #\d+:(\d+)(?:\(([^)]*)\))?:\s*Subtitle:\s*([a-zA-Z0-9_]+)/i
+        );
+        if (subMatch) {
+          let langCode = (subMatch[2] || '').trim();
+          const codec = subMatch[3].toLowerCase();
+          let title = '';
+
+          for (let j = i + 1; j < Math.min(i + 7, lines.length); j++) {
+            if (/^\s*(Stream #|Chapter #)/i.test(lines[j])) break;
+            const titleMatch = lines[j].match(/^\s*title\s*:\s*(.+)$/i);
+            if (titleMatch && !title) title = titleMatch[1].trim();
+            const langMetaMatch = lines[j].match(/^\s*language\s*:\s*(.+)$/i);
+            if (langMetaMatch && !langCode) langCode = langMetaMatch[1].trim();
+          }
+
+          const language = normalizeLanguage(langCode);
+          subtitleTracks.push({
+            index: subIdx,
+            streamIndex: Number(subMatch[1]),
+            langCode: langCode || 'und',
+            language: language !== 'Unknown' ? language : title || `Subtitle ${subIdx + 1}`,
+            title,
+            codec,
+            supported: TEXT_SUBTITLE_CODECS.has(codec)
+          });
+          subIdx++;
         }
       }
 
-      resolve({ videoCodec, audioTracks });
+      // Disambiguate audio labels when multiple tracks share the same title or lack language metadata
+      const titleCounts = new Map();
+      for (const t of audioTracks) {
+        if (t.title) titleCounts.set(t.title, (titleCounts.get(t.title) || 0) + 1);
+      }
+
+      for (const t of audioTracks) {
+        const cleanCh = t.channels ? ` • ${t.channels}` : '';
+        if (t.language !== 'Unknown') {
+          t.displayLabel = t.language;
+        } else if (t.title && (titleCounts.get(t.title) || 0) === 1) {
+          t.displayLabel = t.title;
+        } else {
+          t.displayLabel = `Track ${t.index + 1}${cleanCh ? ` (${t.channels})` : ''}`;
+        }
+        // Keep `language` field populated for UI backward compatibility
+        t.language = t.displayLabel;
+      }
+
+      resolve({
+        duration,
+        videoCodec,
+        pixFmt,
+        width,
+        height,
+        videoStreamIndex,
+        audioTracks,
+        subtitleTracks: subtitleTracks.filter((s) => s.supported)
+      });
     });
 
     ff.on('error', () => {
-      resolve({ videoCodec: 'unknown', audioTracks: [] });
+      clearTimeout(killTimer);
+      resolve({
+        duration: 0,
+        videoCodec: 'unknown',
+        pixFmt: 'yuv420p',
+        width: 0,
+        height: 0,
+        videoStreamIndex: 0,
+        audioTracks: [],
+        subtitleTracks: []
+      });
     });
   });
 }
 
-function cleanupRoomTranscode(roomId) {
-  const key = (roomId || '').toUpperCase();
+function isEightBitPixFmt(pixFmt) {
+  return !pixFmt || !/10|12|16/.test(pixFmt);
+}
+
+function isNativeBrowserCandidate(fileName, mediaInfo) {
+  const extOk = /\.(mp4|webm|m4v|mov|mkv)$/i.test(fileName || '');
+  if (!extOk) return false;
+  const videoOk = BROWSER_VIDEO_CODECS.has(mediaInfo.videoCodec) && isEightBitPixFmt(mediaInfo.pixFmt);
+  if (!videoOk) return false;
+  if (mediaInfo.audioTracks.length === 0) return true;
+  const defaultTrack = mediaInfo.audioTracks.find((t) => t.isDefault) || mediaInfo.audioTracks[0];
+  return BROWSER_AUDIO_CODECS.has(defaultTrack.codec);
+}
+
+function killRoomProcess(roomId) {
+  const key = String(roomId || '').toUpperCase();
   const proc = roomProcesses.get(key);
   if (proc && !proc.killed) {
-    proc.kill('SIGKILL');
+    try {
+      proc.kill('SIGKILL');
+    } catch {
+      // Ignore already exited
+    }
   }
   roomProcesses.delete(key);
+}
+
+function cleanupRoomTranscode(roomId) {
+  const key = String(roomId || '').toUpperCase();
+  killRoomProcess(key);
+  closeBridge(key);
 
   const info = roomMediaInfo.get(key);
-  if (info?.filePath && fs.existsSync(info.filePath)) {
-    fs.unlink(info.filePath, () => {});
+  if (info?.cachedSubtitles) {
+    info.cachedSubtitles.clear();
   }
   roomMediaInfo.delete(key);
 }
 
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, transcodeDir),
-  filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname || '.mkv').toLowerCase();
-    cb(null, `${req.params.roomId.toUpperCase()}_${Date.now()}${ext}`);
+function shutdownAllTranscodes() {
+  for (const key of Array.from(roomProcesses.keys())) {
+    cleanupRoomTranscode(key);
   }
-});
-
-const upload = multer({
-  storage,
-  limits: { fileSize: 10 * 1024 * 1024 * 1024 }
-});
-
-// Chunked upload for large MKV/HEVC files (bypasses 413/timeout proxy limits in Codespaces/Nginx)
-const chunkUpload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 50 * 1024 * 1024 }
-});
-
-router.post('/:roomId/transcode-chunk', authMiddleware, chunkUpload.single('chunk'), (req, res) => {
-  try {
-    if (!req.file) {
-      return res.status(400).json({ error: 'No chunk data provided' });
-    }
-    const roomId = req.params.roomId.toUpperCase();
-    const uploadId = String(req.body.uploadId || 'default').replace(/[^a-zA-Z0-9_-]/g, '');
-    const chunkIndex = Number(req.body.chunkIndex || 0);
-    const partPath = path.join(transcodeDir, `${roomId}_${uploadId}.part`);
-
-    if (chunkIndex === 0) {
-      cleanupRoomTranscode(roomId);
-      if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
-    }
-
-    fs.appendFileSync(partPath, req.file.buffer);
-    return res.json({ ok: true, chunkIndex });
-  } catch (err) {
-    console.error('Transcode chunk error:', err);
-    return res.status(500).json({ error: 'Chunk upload failed' });
+  for (const key of Array.from(roomMediaInfo.keys())) {
+    cleanupRoomTranscode(key);
   }
-});
+}
 
-router.post('/:roomId/transcode-complete', authMiddleware, async (req, res) => {
+// Host registers local file via Zero-Disk Source Bridge and probes headers (~1s, 0 bytes saved to disk)
+router.post('/:roomId/bridge/register', authMiddleware, async (req, res) => {
   try {
     const roomId = req.params.roomId.toUpperCase();
-    const uploadId = String(req.body.uploadId || 'default').replace(/[^a-zA-Z0-9_-]/g, '');
-    const ext = path.extname(req.body.filename || '.mkv').toLowerCase() || '.mkv';
-    const partPath = path.join(transcodeDir, `${roomId}_${uploadId}.part`);
-    const finalPath = path.join(transcodeDir, `${roomId}_${Date.now()}${ext}`);
-
-    if (!fs.existsSync(partPath)) {
-      return res.status(404).json({ error: 'Uploaded file parts not found' });
+    const access = await verifyRoomParticipant(roomId, req.user.id, { hostOnly: true });
+    if (!access.ok) {
+      return res.status(access.status).json({ error: access.error });
     }
 
-    fs.renameSync(partPath, finalPath);
-    const mediaInfo = await probeMediaInfo(finalPath);
-
-    roomMediaInfo.set(roomId, {
-      filePath: finalPath,
-      videoCodec: mediaInfo.videoCodec,
-      audioTracks: mediaInfo.audioTracks
-    });
-
-    return res.json({
-      ok: true,
-      streamUrl: `/api/rooms/${roomId}/transcode-stream`,
-      videoCodec: mediaInfo.videoCodec,
-      audioTracks: mediaInfo.audioTracks
-    });
-  } catch (err) {
-    console.error('Transcode complete error:', err);
-    return res.status(500).json({ error: 'Failed to finalize transcode file' });
-  }
-});
-
-// Host uploads MKV/multi-audio/HEVC file and probes all embedded audio tracks
-router.post('/:roomId/transcode-source', authMiddleware, upload.single('movie'), async (req, res) => {
-  try {
-    if (!req.file) {
-      return res.status(400).json({ error: 'No movie file provided' });
+    const { fileName, fileSize, mimeType, socketId } = req.body || {};
+    if (!fileSize || Number(fileSize) <= 0) {
+      return res.status(400).json({ error: 'Valid fileSize is required' });
     }
-    const roomId = req.params.roomId.toUpperCase();
+
     cleanupRoomTranscode(roomId);
 
-    const mediaInfo = await probeMediaInfo(req.file.path);
-    roomMediaInfo.set(roomId, {
-      filePath: req.file.path,
-      videoCodec: mediaInfo.videoCodec,
-      audioTracks: mediaInfo.audioTracks
+    const bridge = createBridge({
+      roomId,
+      hostUserId: req.user.id,
+      hostSocketId: socketId || null,
+      fileName,
+      fileSize: Number(fileSize),
+      mimeType
     });
+
+    const port = req.socket?.localPort || Number(process.env.PORT || 5000);
+    const sourceUrl = `http://127.0.0.1:${port}/api/rooms/${roomId}/bridge/${bridge.bridgeId}/stream?secret=${bridge.secret}`;
+
+    const mediaInfo = await probeMediaInfo(sourceUrl);
+
+    // Bridge may have been closed if host switched file mid-probe
+    if (bridge.closed || getBridge(roomId)?.bridgeId !== bridge.bridgeId) {
+      return res.status(409).json({ error: 'Movie selection was superseded' });
+    }
+
+    roomMediaInfo.set(roomId, {
+      bridgeId: bridge.bridgeId,
+      sourceUrl,
+      fileName: bridge.fileName,
+      ...mediaInfo,
+      cachedSubtitles: new Map()
+    });
+
+    const browserPlayable = isNativeBrowserCandidate(bridge.fileName, mediaInfo);
 
     return res.json({
       ok: true,
+      bridgeId: bridge.bridgeId,
       streamUrl: `/api/rooms/${roomId}/transcode-stream`,
+      duration: mediaInfo.duration,
       videoCodec: mediaInfo.videoCodec,
-      audioTracks: mediaInfo.audioTracks
+      pixFmt: mediaInfo.pixFmt,
+      width: mediaInfo.width,
+      height: mediaInfo.height,
+      audioTracks: mediaInfo.audioTracks,
+      subtitleTracks: mediaInfo.subtitleTracks,
+      browserPlayable
     });
   } catch (err) {
-    console.error('Transcode upload error:', err);
-    return res.status(500).json({ error: 'Failed to prepare live transcode' });
+    console.error('Bridge register error:', err);
+    return res.status(500).json({ error: 'Failed to inspect movie file' });
   }
 });
 
-// Get detected audio tracks for a room
-router.get('/:roomId/audio-tracks', authMiddleware, (req, res) => {
+// Host uploads requested 512 KB byte-range slice into RAM cache (0 bytes stored on disk)
+router.post(
+  '/:roomId/bridge/:bridgeId/chunk',
+  authMiddleware,
+  express.raw({ type: () => true, limit: '4mb' }),
+  async (req, res) => {
+    const roomId = req.params.roomId.toUpperCase();
+    const { bridgeId } = req.params;
+    const reqId = String(req.query.reqId || '');
+
+    const bridge = getBridge(roomId);
+    if (!bridge || bridge.bridgeId !== bridgeId || bridge.hostUserId !== req.user.id) {
+      return res.status(404).json({ error: 'Bridge session not found' });
+    }
+
+    if (!reqId || !Buffer.isBuffer(req.body)) {
+      return res.status(400).json({ error: 'Missing reqId or binary payload' });
+    }
+
+    const ok = resolveBridgeChunk(roomId, bridgeId, reqId, req.body);
+    return res.json({ ok });
+  }
+);
+
+router.post('/:roomId/bridge/:bridgeId/fail', authMiddleware, (req, res) => {
   const roomId = req.params.roomId.toUpperCase();
+  const { bridgeId } = req.params;
+  const bridge = getBridge(roomId);
+  if (!bridge || bridge.bridgeId !== bridgeId || bridge.hostUserId !== req.user.id) {
+    return res.status(404).json({ ok: false });
+  }
+  const { reqId, reason } = req.body || {};
+  failBridgeChunk(roomId, bridgeId, reqId, reason);
+  return res.json({ ok: true });
+});
+
+// Internal loopback HTTP Range endpoint consumed by FFmpeg
+router.get('/:roomId/bridge/:bridgeId/stream', serveBridgeStream);
+router.head('/:roomId/bridge/:bridgeId/stream', serveBridgeStream);
+
+// Get detected audio & subtitle tracks for a room
+router.get('/:roomId/audio-tracks', authMiddleware, async (req, res) => {
+  const roomId = req.params.roomId.toUpperCase();
+  const access = await verifyRoomParticipant(roomId, req.user.id);
+  if (!access.ok) {
+    return res.status(access.status).json({ error: access.error });
+  }
   const info = roomMediaInfo.get(roomId);
   if (!info) {
-    return res.json({ audioTracks: [] });
+    return res.json({ audioTracks: [], subtitleTracks: [] });
   }
-  return res.json({ audioTracks: info.audioTracks, videoCodec: info.videoCodec });
+  return res.json({
+    audioTracks: info.audioTracks,
+    subtitleTracks: info.subtitleTracks || [],
+    videoCodec: info.videoCodec,
+    duration: info.duration
+  });
 });
 
-// Live on-the-fly FFmpeg stream with explicit audio track mapping (?start=0&audio=0)
-router.get('/:roomId/transcode-stream', (req, res) => {
+// Extract embedded text subtitle track on-demand into WebVTT (cached in RAM)
+router.get('/:roomId/subtitle/:subIdx', async (req, res) => {
   const token = req.query.token || (req.headers.authorization || '').replace('Bearer ', '');
-  if (!token) {
-    return res.status(401).json({ error: 'Authentication required' });
-  }
+  if (!token) return res.status(401).json({ error: 'Authentication required' });
+
+  let user;
   try {
-    verifyToken(token);
+    user = verifyToken(token);
   } catch {
     return res.status(401).json({ error: 'Invalid token' });
   }
 
   const roomId = req.params.roomId.toUpperCase();
+  const access = await verifyRoomParticipant(roomId, user.id);
+  if (!access.ok) {
+    return res.status(access.status).json({ error: access.error });
+  }
+
   const info = roomMediaInfo.get(roomId);
-  if (!info || !fs.existsSync(info.filePath)) {
-    return res.status(404).json({ error: 'Transcode source not found' });
+  const subIdx = Math.max(0, Number(req.params.subIdx || 0));
+  if (!info || !info.sourceUrl) {
+    return res.status(404).json({ error: 'Media source not active' });
+  }
+  if (!info.subtitleTracks || subIdx >= info.subtitleTracks.length) {
+    return res.status(404).json({ error: 'Subtitle track not found' });
+  }
+
+  if (info.cachedSubtitles.has(subIdx)) {
+    res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+    return res.send(info.cachedSubtitles.get(subIdx));
+  }
+
+  const args = [
+    '-rw_timeout', '30000000',
+    '-seekable', '1',
+    '-i', info.sourceUrl,
+    '-map', `0:s:${subIdx}`,
+    '-f', 'webvtt',
+    'pipe:1'
+  ];
+
+  const ff = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const chunks = [];
+  let closed = false;
+
+  req.on('close', () => {
+    closed = true;
+    if (!ff.killed) ff.kill('SIGKILL');
+  });
+
+  ff.stdout.on('data', (chunk) => chunks.push(chunk));
+  ff.stderr.on('data', () => {});
+
+  ff.on('close', (code) => {
+    if (closed) return;
+    if (code !== 0 || chunks.length === 0) {
+      return res.status(502).json({ error: 'Failed to extract embedded subtitle track' });
+    }
+    const vtt = Buffer.concat(chunks).toString('utf8');
+    info.cachedSubtitles.set(subIdx, vtt);
+    res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+    return res.send(vtt);
+  });
+});
+
+// Live on-the-fly FFmpeg stream reading from Zero-Disk Source Bridge (?start=0&audio=0&copyHevc=0)
+router.get('/:roomId/transcode-stream', async (req, res) => {
+  const token = req.query.token || (req.headers.authorization || '').replace('Bearer ', '');
+  if (!token) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+
+  let user;
+  try {
+    user = verifyToken(token);
+  } catch {
+    return res.status(401).json({ error: 'Invalid token' });
+  }
+
+  const roomId = req.params.roomId.toUpperCase();
+  const access = await verifyRoomParticipant(roomId, user.id);
+  if (!access.ok) {
+    return res.status(access.status).json({ error: access.error });
+  }
+
+  const info = roomMediaInfo.get(roomId);
+  const bridge = getBridge(roomId);
+  if (!info || !bridge || bridge.closed) {
+    return res.status(404).json({ error: 'Live movie bridge is not active. Please re-select the movie.' });
   }
 
   const startSec = Math.max(0, Number(req.query.start || 0));
   const audioIdx = Math.max(0, Number(req.query.audio || 0));
+  const allowHevcCopy = req.query.copyHevc === '1';
 
   if (info.audioTracks.length > 0 && audioIdx >= info.audioTracks.length) {
     return res.status(404).json({ error: `Requested audio track #${audioIdx + 1} is not present in this file.` });
   }
 
-  res.writeHead(200, {
-    'Content-Type': 'video/mp4',
-    'Cache-Control': 'no-cache',
-    'Connection': 'keep-alive'
-  });
+  const canCopyH264 = info.videoCodec === 'h264' && isEightBitPixFmt(info.pixFmt);
+  const canCopyHevc = allowHevcCopy && info.videoCodec === 'hevc' && isEightBitPixFmt(info.pixFmt);
+  const canCopyVideo = canCopyH264 || canCopyHevc;
 
-  // If video is already H.264 (like x264 MKV), copy video stream directly (0% video CPU, 100% original quality!)
-  const canCopyVideo = info.videoCodec === 'h264';
+  const isLowCpuServer = os.cpus().length <= 2 || Boolean(process.env.RENDER || process.env.LOW_CPU_MODE === 'true');
+
+  const videoArgs = canCopyVideo
+    ? ['-c:v', 'copy']
+    : isLowCpuServer
+    ? [
+        '-threads', '0',
+        '-c:v', 'libx264',
+        '-preset', 'ultrafast',
+        '-tune', 'zerolatency',
+        '-crf', '23',
+        '-maxrate', '3500k',
+        '-bufsize', '6M',
+        '-g', '48',
+        '-pix_fmt', 'yuv420p',
+        '-vf', "scale='min(1280,iw)':-2"
+      ]
+    : [
+        '-threads', '0',
+        '-c:v', 'libx264',
+        '-preset', 'superfast',
+        '-crf', '20',
+        '-maxrate', '8M',
+        '-bufsize', '14M',
+        '-g', '48',
+        '-pix_fmt', 'yuv420p',
+        '-vf', "scale='min(1920,iw)':-2"
+      ];
+
+  const audioArgs =
+    info.audioTracks.length > 0
+      ? ['-map', `0:a:${audioIdx}`, '-c:a', 'aac', '-b:a', '192k', '-ac', '2']
+      : ['-an'];
 
   const args = [
+    '-rw_timeout', '30000000',
+    '-seekable', '1',
     ...(startSec > 0 ? ['-ss', String(startSec)] : []),
-    '-i', info.filePath,
-    '-map', '0:v:0',
-    '-map', `0:a:${audioIdx}`,
-    ...(canCopyVideo
-      ? ['-c:v', 'copy']
-      : [
-          '-threads', '0',
-          '-c:v', 'libx264',
-          '-preset', 'superfast',
-          '-crf', '18',
-          '-maxrate', '10M',
-          '-bufsize', '16M',
-          '-g', '48',
-          '-pix_fmt', 'yuv420p',
-          '-vf', "scale='min(1920,iw)':-2"
-        ]),
-    '-c:a', 'aac',
-    '-b:a', '192k',
-    '-ac', '2',
+    '-i', info.sourceUrl,
+    '-map', `0:${info.videoStreamIndex}`,
+    ...audioArgs,
+    ...videoArgs,
     '-avoid_negative_ts', 'make_zero',
     '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
     '-frag_duration', '500000',
@@ -318,22 +631,80 @@ router.get('/:roomId/transcode-stream', (req, res) => {
     'pipe:1'
   ];
 
-  const prevProc = roomProcesses.get(roomId);
-  if (prevProc && !prevProc.killed) {
-    prevProc.kill('SIGKILL');
-  }
+  killRoomProcess(roomId);
 
   const ff = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   roomProcesses.set(roomId, ff);
-  ff.stdout.pipe(res);
 
-  ff.stderr.on('data', () => {
-    // Drain stderr so ffmpeg never blocks
+  let headersSent = false;
+  let clientClosed = false;
+  let stderrTail = '';
+
+  ff.stdout.on('data', (chunk) => {
+    if (clientClosed || res.destroyed) return;
+    if (!headersSent) {
+      headersSent = true;
+      res.writeHead(200, {
+        'Content-Type': 'video/mp4',
+        'Cache-Control': 'no-store, no-cache',
+        'Access-Control-Allow-Origin': req.headers.origin || '*',
+        'Access-Control-Allow-Credentials': 'true',
+        'Access-Control-Expose-Headers': 'X-Video-Mode',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+        'X-Video-Mode': canCopyVideo ? 'copy' : 'transcode'
+      });
+    }
+    const ok = res.write(chunk);
+    if (!ok) {
+      ff.stdout.pause();
+    }
+  });
+
+  res.on('drain', () => {
+    if (!clientClosed && !ff.killed) {
+      ff.stdout.resume();
+    }
+  });
+
+  ff.stderr.on('data', (chunk) => {
+    const str = chunk.toString();
+    stderrTail = (stderrTail + str).slice(-1200);
+  });
+
+  ff.on('close', (code) => {
+    if (roomProcesses.get(roomId) === ff) {
+      roomProcesses.delete(roomId);
+    }
+    if (clientClosed) return;
+    if (!headersSent) {
+      return res.status(502).json({
+        error: `Live stream initialization failed (exit ${code}): ${stderrTail.split('\n').slice(-2).join(' ')}`
+      });
+    }
+    if (!res.writableEnded) {
+      res.end();
+    }
+  });
+
+  ff.on('error', (err) => {
+    if (roomProcesses.get(roomId) === ff) {
+      roomProcesses.delete(roomId);
+    }
+    if (!clientClosed && !headersSent) {
+      res.status(500).json({ error: `FFmpeg execution error: ${err.message}` });
+    } else if (!res.writableEnded) {
+      res.destroy(err);
+    }
   });
 
   req.on('close', () => {
+    clientClosed = true;
     if (!ff.killed) {
-      ff.kill('SIGKILL');
+      try {
+        ff.kill('SIGKILL');
+      } catch {
+        // Ignore
+      }
     }
     if (roomProcesses.get(roomId) === ff) {
       roomProcesses.delete(roomId);
@@ -343,5 +714,7 @@ router.get('/:roomId/transcode-stream', (req, res) => {
 
 module.exports = {
   transcodeRouter: router,
-  cleanupRoomTranscode
+  cleanupRoomTranscode,
+  purgeTranscodeTempDir,
+  shutdownAllTranscodes
 };

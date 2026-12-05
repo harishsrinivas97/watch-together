@@ -16,7 +16,8 @@ import {
   Copy,
   Check,
   Upload,
-  Languages
+  Languages,
+  Monitor
 } from 'lucide-react';
 import { formatTime } from '../utils/api';
 
@@ -30,36 +31,66 @@ export default function VideoPlayer({
   currentTime,
   duration,
   playbackRate,
+  volume = 1,
+  muted = false,
   isBuffering,
   peerBuffering,
+  pausedForPartner = false,
+  onResumeFromBufferWait,
   videoError,
-  transcodeProgress,
+  transcodeStatus = null,
   reactions = [],
   audioTracks = [],
   selectedAudioTrack = 0,
   audioError = '',
+  subtitleTracks = [],
+  selectedSubtitleTrack = null,
+  subtitleUrl = null,
+  subtitleLoading = false,
+  theaterMode = false,
+  isCrossOriginStream = false,
+  onToggleTheaterMode,
   onSelectAudioTrack,
+  onSelectEmbeddedSubtitle,
+  onUploadSubtitleFile,
+  onClearSubtitles,
   onSendReaction,
   onPlayPause,
   onSeek,
   onSkip,
   onRateChange,
+  onVolumeChange,
+  onToggleMute,
   onLocalTimeUpdate,
-  onBufferingChange,
   onLoadedMetadata,
+  onCanPlay,
+  onBufferingChange,
   onVideoError,
   onFileSelect
 }) {
   const containerRef = useRef(null);
-  const [volume, setVolume] = useState(1);
-  const [muted, setMuted] = useState(false);
+  const controlsRef = useRef(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showControls, setShowControls] = useState(true);
-  const [subtitleUrl, setSubtitleUrl] = useState(null);
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
   const [showAudioMenu, setShowAudioMenu] = useState(false);
+  const [showSubMenu, setShowSubMenu] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [isSeeking, setIsSeeking] = useState(false);
+  const [seekPreviewTime, setSeekPreviewTime] = useState(0);
   const hideTimerRef = useRef(null);
+
+  // Keep latest callbacks in ref so keyboard listener binds once and never leaks/churns
+  const keyHandlersRef = useRef({});
+  keyHandlersRef.current = {
+    movieMeta,
+    volume,
+    onPlayPause,
+    onSkip,
+    onVolumeChange,
+    onToggleMute,
+    onToggleTheaterMode
+  };
 
   useEffect(() => {
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -67,65 +98,80 @@ export default function VideoPlayer({
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  // Netflix/YouTube-style keyboard shortcuts (ignored while typing in chat/inputs)
+  // Close open control popovers on outside click
+  useEffect(() => {
+    const onDocClick = (e) => {
+      if (controlsRef.current && !controlsRef.current.contains(e.target)) {
+        setShowSpeedMenu(false);
+        setShowAudioMenu(false);
+        setShowSubMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, []);
+
+  const toggleFullscreen = async () => {
+    if (!containerRef.current) return;
+    if (!document.fullscreenElement) {
+      await containerRef.current.requestFullscreen().catch(() => {});
+    } else {
+      await document.exitFullscreen().catch(() => {});
+    }
+  };
+
+  // Keyboard shortcuts (bound once)
   useEffect(() => {
     const onKeyDown = (e) => {
       const tag = document.activeElement?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-      if (!movieMeta) return;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
-      if (e.code === 'Space' || e.key === 'k') {
+      if (e.key === 'Escape') {
+        setShowSpeedMenu(false);
+        setShowAudioMenu(false);
+        setShowSubMenu(false);
+        return;
+      }
+
+      const h = keyHandlersRef.current;
+      if (!h.movieMeta) return;
+
+      if (e.code === 'Space' || e.key === 'k' || e.key === 'K') {
         e.preventDefault();
-        onPlayPause?.();
-      } else if (e.key === 'ArrowLeft') {
+        h.onPlayPause?.();
+      } else if (e.key === 'ArrowLeft' || e.key === 'j' || e.key === 'J') {
         e.preventDefault();
-        onSkip?.(-10);
-      } else if (e.key === 'ArrowRight') {
+        h.onSkip?.(-10);
+      } else if (e.key === 'ArrowRight' || e.key === 'l' || e.key === 'L') {
         e.preventDefault();
-        onSkip?.(10);
+        h.onSkip?.(10);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        h.onVolumeChange?.(Math.min(1, Math.round((h.volume + 0.1) * 20) / 20));
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        h.onVolumeChange?.(Math.max(0, Math.round((h.volume - 0.1) * 20) / 20));
       } else if (e.key === 'f' || e.key === 'F') {
         e.preventDefault();
         toggleFullscreen();
       } else if (e.key === 'm' || e.key === 'M') {
         e.preventDefault();
-        toggleMute();
+        h.onToggleMute?.();
+      } else if (e.key === 't' || e.key === 'T') {
+        e.preventDefault();
+        h.onToggleTheaterMode?.();
       }
     };
+
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  });
+  }, []);
 
   const handleMouseMove = () => {
     setShowControls(true);
     clearTimeout(hideTimerRef.current);
     if (isPlaying) {
       hideTimerRef.current = setTimeout(() => setShowControls(false), 3000);
-    }
-  };
-
-  const toggleMute = () => {
-    if (!videoRef.current) return;
-    const nextMuted = !muted;
-    videoRef.current.muted = nextMuted;
-    setMuted(nextMuted);
-  };
-
-  const handleVolumeChange = (e) => {
-    const val = parseFloat(e.target.value);
-    setVolume(val);
-    if (videoRef.current) {
-      videoRef.current.volume = val;
-      videoRef.current.muted = val === 0;
-    }
-    setMuted(val === 0);
-  };
-
-  const toggleFullscreen = async () => {
-    if (!containerRef.current) return;
-    if (!document.fullscreenElement) {
-      await containerRef.current.requestFullscreen();
-    } else {
-      await document.exitFullscreen();
     }
   };
 
@@ -142,25 +188,15 @@ export default function VideoPlayer({
     }
   };
 
-  const handleSubtitleUpload = (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (subtitleUrl) URL.revokeObjectURL(subtitleUrl);
-
-    if (file.name.endsWith('.srt')) {
-      // Convert SRT to WebVTT on the fly
-      file.text().then((srt) => {
-        const vtt = 'WEBVTT\n\n' + srt.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
-        const blob = new Blob([vtt], { type: 'text/vtt' });
-        setSubtitleUrl(URL.createObjectURL(blob));
-      });
-    } else {
-      setSubtitleUrl(URL.createObjectURL(file));
-    }
-  };
-
   const effectiveDuration = Math.max(duration || 0, movieMeta?.duration || 0);
-  const progressPercent = effectiveDuration > 0 ? Math.min(100, (currentTime / effectiveDuration) * 100) : 0;
+  const displayedTime = isSeeking ? seekPreviewTime : currentTime;
+  const progressPercent = effectiveDuration > 0 ? Math.min(100, (displayedTime / effectiveDuration) * 100) : 0;
+
+  const commitSeek = (val) => {
+    if (!isSeeking) return;
+    setIsSeeking(false);
+    onSeek?.(val);
+  };
 
   return (
     <div
@@ -172,9 +208,11 @@ export default function VideoPlayer({
       <video
         ref={videoRef}
         className="h-full w-full object-contain"
+        crossOrigin={isCrossOriginStream ? 'anonymous' : undefined}
         playsInline
         preload="auto"
         onClick={onPlayPause}
+        onDoubleClick={toggleFullscreen}
         onTimeUpdate={(e) => {
           onLocalTimeUpdate?.(e);
           if (isBuffering) onBufferingChange?.(false);
@@ -182,43 +220,34 @@ export default function VideoPlayer({
         onLoadedMetadata={onLoadedMetadata}
         onWaiting={() => onBufferingChange?.(true)}
         onPlaying={() => onBufferingChange?.(false)}
-        onCanPlay={() => onBufferingChange?.(false)}
+        onCanPlay={() => {
+          onCanPlay?.();
+          onBufferingChange?.(false);
+        }}
         onError={onVideoError}
       >
         {subtitleUrl && <track kind="subtitles" src={subtitleUrl} srcLang="en" label="Subtitles" default />}
       </video>
 
-      {/* Live FFmpeg Transcode Preparation Overlay */}
-      {transcodeProgress !== null && (
-        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#09090f]/95 p-6 text-center">
+      {/* Zero-Disk Probe / Stream Preparation Overlay */}
+      {transcodeStatus && (
+        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#09090f]/92 p-6 text-center backdrop-blur-xs">
           <Loader2 className="h-10 w-10 animate-spin text-purple-400" />
-          <p className="mt-3 text-sm font-semibold text-white">
-            Converting unsupported codec (H.265/MKV) for live playback... {transcodeProgress}%
-          </p>
-          <div className="mt-3 h-2 w-64 overflow-hidden rounded-full bg-white/10">
-            <div
-              className="h-full gradient-accent transition-all duration-200"
-              style={{ width: `${transcodeProgress}%` }}
-            />
-          </div>
-          <p className="mt-2 text-xs text-zinc-400">
-            Streaming starts automatically once ready.
+          <p className="mt-3 text-sm font-semibold text-white">{transcodeStatus}</p>
+          <p className="mt-1.5 text-xs text-zinc-400">
+            Streaming directly from your computer — zero server movie storage used.
           </p>
         </div>
       )}
 
       {/* Video codec/format error overlay */}
       {videoError && (
-        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-[#09090f]/95 p-6 text-center">
+        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#09090f]/95 p-6 text-center">
           <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-amber-500/30 bg-amber-500/15 text-amber-400">
             <AlertTriangle className="h-6 w-6" />
           </div>
-          <p className="text-base font-semibold text-white">Unsupported Browser Video Codec</p>
+          <p className="text-base font-semibold text-white">Playback Error</p>
           <p className="mt-1.5 max-w-lg text-xs leading-relaxed text-zinc-300">{videoError}</p>
-          <p className="mt-2 max-w-lg text-[11px] text-zinc-400">
-            Tip: For H.265 MP4s, try opening in <strong className="text-zinc-200">Microsoft Edge</strong> or{' '}
-            <strong className="text-zinc-200">Safari</strong>, or convert to MP4 (H.264/AAC) for universal browser playback.
-          </p>
 
           {isHost && (
             <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
@@ -254,7 +283,7 @@ export default function VideoPlayer({
       )}
 
       {/* Center Play Button Overlay when paused with a loaded movie */}
-      {movieMeta && !isPlaying && !isBuffering && !videoError && (
+      {movieMeta && !isPlaying && !isBuffering && !pausedForPartner && !videoError && !transcodeStatus && (
         <button
           type="button"
           onClick={onPlayPause}
@@ -268,7 +297,7 @@ export default function VideoPlayer({
       )}
 
       {/* Empty state before movie is loaded */}
-      {!movieMeta && (
+      {!movieMeta && !transcodeStatus && (
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-br from-[#10101c] via-[#09090f] to-[#130f26] p-6 text-center">
           <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-2xl border border-purple-500/30 bg-purple-600/15">
             <Film className="h-8 w-8 text-purple-400" />
@@ -278,36 +307,43 @@ export default function VideoPlayer({
           </h3>
           <p className="mt-1.5 max-w-md text-sm text-zinc-400">
             {isHost
-              ? 'Your movie stays on your computer and streams directly to your friend via encrypted WebRTC.'
+              ? 'Supports MP4, MKV, WebM, MOV & AVI. Streams peer-to-peer without saving movies on the server.'
               : 'Once the host picks a movie and starts playback, the live stream will appear here automatically.'}
           </p>
         </div>
       )}
 
       {/* Click to Unmute Pill when browser autoplay muted the stream */}
-      {isPlaying && (muted || videoRef.current?.muted) && movieMeta && (
+      {isPlaying && muted && movieMeta && (
         <button
           type="button"
-          onClick={() => {
-            if (videoRef.current) {
-              videoRef.current.muted = false;
-              videoRef.current.volume = volume || 1;
-            }
-            setMuted(false);
-          }}
+          onClick={onToggleMute}
           className="absolute right-4 top-4 z-30 inline-flex items-center gap-1.5 rounded-full border border-purple-500/50 bg-black/80 px-3.5 py-1.5 text-xs font-semibold text-white shadow-lg backdrop-blur-md transition hover:bg-purple-600"
         >
           <VolumeX className="h-3.5 w-3.5 text-red-400" /> Click to Unmute
         </button>
       )}
 
-      {/* Buffering overlay */}
-      {(isBuffering || peerBuffering) && isPlaying && movieMeta && (
-        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center bg-black/55 backdrop-blur-xs">
+      {/* Auto-Wait / Buffering overlay */}
+      {((isBuffering || peerBuffering) && isPlaying || pausedForPartner) && movieMeta && !transcodeStatus && (
+        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-black/60 backdrop-blur-xs">
           <Loader2 className="h-10 w-10 animate-spin text-purple-400" />
-          <p className="mt-2 text-xs font-medium text-zinc-200">
-            {peerBuffering ? 'Partner is buffering...' : 'Buffering stream...'}
+          <p className="mt-2.5 text-sm font-medium text-white">
+            {pausedForPartner
+              ? 'Waiting for partner to finish buffering...'
+              : peerBuffering
+              ? 'Partner is buffering — adapting stream...'
+              : 'Buffering stream...'}
           </p>
+          {pausedForPartner && isHost && onResumeFromBufferWait && (
+            <button
+              type="button"
+              onClick={onResumeFromBufferWait}
+              className="mt-3 rounded-xl border border-white/20 bg-white/10 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-white/20"
+            >
+              Resume Anyway
+            </button>
+          )}
         </div>
       )}
 
@@ -329,21 +365,33 @@ export default function VideoPlayer({
 
       {/* Controls Bar */}
       <div
+        ref={controlsRef}
         className={`absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/95 via-black/70 to-transparent px-4 pb-3 pt-10 transition-opacity duration-300 ${
           showControls || !isPlaying ? 'opacity-100' : 'opacity-0'
         }`}
       >
         {/* Progress Bar */}
         <div className="mb-3 flex items-center gap-3">
-          <span className="w-12 text-right font-mono text-xs text-zinc-300">{formatTime(currentTime)}</span>
+          <span className="w-12 text-right font-mono text-xs text-zinc-300">{formatTime(displayedTime)}</span>
           <div className="relative flex-1">
             <input
               type="range"
               min={0}
               max={effectiveDuration || 100}
-              step={0.1}
-              value={Math.min(currentTime, effectiveDuration || 100)}
-              onChange={(e) => onSeek(parseFloat(e.target.value))}
+              step={0.5}
+              value={Math.min(displayedTime, effectiveDuration || 100)}
+              onPointerDown={() => setIsSeeking(true)}
+              onChange={(e) => {
+                const val = parseFloat(e.target.value);
+                if (isSeeking) {
+                  setSeekPreviewTime(val);
+                } else {
+                  onSeek?.(val);
+                }
+              }}
+              onPointerUp={(e) => commitSeek(parseFloat(e.currentTarget.value))}
+              onPointerCancel={() => setIsSeeking(false)}
+              onBlur={() => setIsSeeking(false)}
               className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-white/20 accent-purple-500"
               style={{
                 background: `linear-gradient(to right, #8b5cf6 ${progressPercent}%, rgba(255,255,255,0.2) ${progressPercent}%)`
@@ -367,23 +415,23 @@ export default function VideoPlayer({
             <button
               onClick={() => onSkip(-10)}
               className="rounded-lg p-2 text-zinc-300 transition hover:bg-white/10 hover:text-white"
-              title="Back 10s"
+              title="Back 10s (J / ←)"
             >
               <RotateCcw className="h-4 w-4" />
             </button>
             <button
               onClick={() => onSkip(10)}
               className="rounded-lg p-2 text-zinc-300 transition hover:bg-white/10 hover:text-white"
-              title="Forward 10s"
+              title="Forward 10s (L / →)"
             >
               <RotateCw className="h-4 w-4" />
             </button>
 
             <div className="hidden items-center gap-1.5 sm:flex">
               <button
-                onClick={toggleMute}
+                onClick={onToggleMute}
                 className="rounded-lg p-2 text-zinc-300 transition hover:bg-white/10 hover:text-white"
-                title={muted ? 'Unmute' : 'Mute'}
+                title={muted ? 'Unmute (M)' : 'Mute (M)'}
               >
                 {muted || volume === 0 ? <VolumeX className="h-4 w-4 text-red-400" /> : <Volume2 className="h-4 w-4" />}
               </button>
@@ -393,7 +441,7 @@ export default function VideoPlayer({
                 max={1}
                 step={0.05}
                 value={muted ? 0 : volume}
-                onChange={handleVolumeChange}
+                onChange={(e) => onVolumeChange?.(parseFloat(e.target.value))}
                 className="h-1 w-20 cursor-pointer accent-purple-500"
               />
             </div>
@@ -426,6 +474,7 @@ export default function VideoPlayer({
                   onClick={() => {
                     setShowAudioMenu((s) => !s);
                     setShowSpeedMenu(false);
+                    setShowSubMenu(false);
                   }}
                   className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
                     audioTracks.length > 0
@@ -440,7 +489,7 @@ export default function VideoPlayer({
                   </span>
                 </button>
                 {showAudioMenu && (
-                  <div className="absolute bottom-10 right-0 z-30 w-52 rounded-xl border border-white/10 bg-[#141422] p-1.5 shadow-xl">
+                  <div className="absolute bottom-10 right-0 z-30 w-56 rounded-xl border border-white/10 bg-[#141422] p-1.5 shadow-xl">
                     <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
                       Audio Language
                     </div>
@@ -457,16 +506,16 @@ export default function VideoPlayer({
                             onSelectAudioTrack?.(track.index);
                             setShowAudioMenu(false);
                           }}
-                          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
                             selectedAudioTrack === track.index
                               ? 'bg-purple-600 text-white'
                               : 'text-zinc-300 hover:bg-white/10'
                           }`}
                         >
-                          <span className="font-medium">{track.language}</span>
-                          <span className="text-[10px] opacity-75">
+                          <span className="truncate font-medium">{track.language}</span>
+                          <span className="shrink-0 text-[10px] opacity-75">
                             {track.codec?.toUpperCase()}
-                            {track.title && track.title !== track.language ? ` • ${track.title}` : ''}
+                            {track.channels ? ` • ${track.channels}` : ''}
                           </span>
                         </button>
                       ))
@@ -479,7 +528,11 @@ export default function VideoPlayer({
             {/* Playback Speed */}
             <div className="relative">
               <button
-                onClick={() => setShowSpeedMenu((s) => !s)}
+                onClick={() => {
+                  setShowSpeedMenu((s) => !s);
+                  setShowAudioMenu(false);
+                  setShowSubMenu(false);
+                }}
                 className="rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs font-semibold text-zinc-200 transition hover:bg-white/15"
                 title="Playback Speed"
               >
@@ -505,16 +558,96 @@ export default function VideoPlayer({
               )}
             </div>
 
-            {/* Subtitles */}
-            <label
-              className={`cursor-pointer rounded-lg p-2 transition hover:bg-white/10 ${
-                subtitleUrl ? 'text-purple-400' : 'text-zinc-300 hover:text-white'
-              }`}
-              title="Load .vtt or .srt subtitles"
-            >
-              <Subtitles className="h-4 w-4" />
-              <input type="file" accept=".vtt,.srt" className="hidden" onChange={handleSubtitleUpload} />
-            </label>
+            {/* Subtitles Menu (Embedded + External .vtt/.srt) */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowSubMenu((s) => !s);
+                  setShowAudioMenu(false);
+                  setShowSpeedMenu(false);
+                }}
+                className={`rounded-lg p-2 transition hover:bg-white/10 ${
+                  subtitleUrl ? 'text-purple-400' : 'text-zinc-300 hover:text-white'
+                }`}
+                title="Subtitles (.vtt / .srt / embedded)"
+              >
+                {subtitleLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Subtitles className="h-4 w-4" />}
+              </button>
+              {showSubMenu && (
+                <div className="absolute bottom-10 right-0 z-30 w-56 rounded-xl border border-white/10 bg-[#141422] p-1.5 shadow-xl">
+                  <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Subtitles
+                  </div>
+
+                  {subtitleUrl && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClearSubtitles?.();
+                        setShowSubMenu(false);
+                      }}
+                      className="block w-full rounded-lg px-2.5 py-1.5 text-left text-xs text-red-300 hover:bg-red-500/10"
+                    >
+                      Turn Off Subtitles
+                    </button>
+                  )}
+
+                  {subtitleTracks.map((sub) => {
+                    const active =
+                      selectedSubtitleTrack?.type === 'embedded' && selectedSubtitleTrack.index === sub.index;
+                    return (
+                      <button
+                        key={sub.index}
+                        type="button"
+                        onClick={() => {
+                          onSelectEmbeddedSubtitle?.(sub);
+                          setShowSubMenu(false);
+                        }}
+                        className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                          active ? 'bg-purple-600 text-white' : 'text-zinc-300 hover:bg-white/10'
+                        }`}
+                      >
+                        <span className="truncate">{sub.language}</span>
+                        <span className="text-[10px] opacity-75">{sub.codec?.toUpperCase()}</span>
+                      </button>
+                    );
+                  })}
+
+                  <label className="mt-1 flex w-full cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/10">
+                    <Upload className="h-3.5 w-3.5 text-purple-400" />
+                    Load .srt / .vtt File
+                    <input
+                      type="file"
+                      accept=".vtt,.srt"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (file) {
+                          onUploadSubtitleFile?.(file);
+                          setShowSubMenu(false);
+                        }
+                      }}
+                    />
+                  </label>
+                </div>
+              )}
+            </div>
+
+            {/* Theater Mode */}
+            {onToggleTheaterMode && (
+              <button
+                type="button"
+                onClick={onToggleTheaterMode}
+                className={`hidden rounded-lg p-2 transition hover:bg-white/10 lg:inline-flex ${
+                  theaterMode ? 'text-purple-400' : 'text-zinc-300 hover:text-white'
+                }`}
+                title="Theater Mode (T)"
+              >
+                <Monitor className="h-4 w-4" />
+              </button>
+            )}
 
             {/* Picture in Picture */}
             {document.pictureInPictureEnabled && (
@@ -531,7 +664,7 @@ export default function VideoPlayer({
             <button
               onClick={toggleFullscreen}
               className="rounded-lg p-2 text-zinc-300 transition hover:bg-white/10 hover:text-white"
-              title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+              title={isFullscreen ? 'Exit Fullscreen (F)' : 'Fullscreen (F)'}
             >
               {isFullscreen ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}
             </button>

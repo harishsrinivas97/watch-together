@@ -1,12 +1,11 @@
 // WebRTC Peer-to-Peer Video Streaming Engine
-// Uses STUN + optional TURN servers for NAT traversal across different internet networks.
+// Fetches runtime STUN/TURN config from backend with public fallback relays.
 
-export const RTC_CONFIG = {
+export const FALLBACK_RTC_CONFIG = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
-    // Free public OpenRelay TURN servers for cross-network / mobile CGNAT traversal
     {
       urls: 'turn:openrelay.metered.ca:80',
       username: 'openrelayproject',
@@ -22,7 +21,6 @@ export const RTC_CONFIG = {
       username: 'openrelayproject',
       credential: 'openrelayproject'
     },
-    // Optional custom TURN server configured via environment variables
     ...(import.meta.env.VITE_TURN_URL
       ? [
           {
@@ -36,23 +34,124 @@ export const RTC_CONFIG = {
   iceCandidatePoolSize: 10
 };
 
-/**
- * Captures a MediaStream from the host's HTML5 <video> element playing a local file.
- * The local movie file never leaves the host's computer except as encrypted P2P WebRTC media frames.
- */
-export function captureVideoStream(videoEl) {
-  if (!videoEl) return null;
-  if (typeof videoEl.captureStream === 'function') {
-    return videoEl.captureStream();
+export const QUALITY_TIERS = {
+  high: { label: 'HD (8 Mbps)', maxBitrate: 8_000_000, scaleDown: 1 },
+  medium: { label: 'Balanced (3 Mbps)', maxBitrate: 3_000_000, scaleDown: 1 },
+  low: { label: 'Smooth (1.5 Mbps)', maxBitrate: 1_500_000, scaleDown: 1.5 },
+  saver: { label: 'Data Saver (750 kbps)', maxBitrate: 750_000, scaleDown: 2 }
+};
+
+export const TIER_ORDER = ['high', 'medium', 'low', 'saver'];
+
+export async function fetchRtcConfig(api) {
+  try {
+    const res = await api.get('/rooms/rtc-config');
+    if (res.data?.iceServers?.length) {
+      return res.data;
+    }
+  } catch {
+    // Fallback gracefully
   }
-  if (typeof videoEl.mozCaptureStream === 'function') {
-    return videoEl.mozCaptureStream();
+  return FALLBACK_RTC_CONFIG;
+}
+
+export function supportsNativeHevc() {
+  if (typeof MediaSource !== 'undefined' && typeof MediaSource.isTypeSupported === 'function') {
+    if (
+      MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L93.B0"') ||
+      MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L93.B0"')
+    ) {
+      return true;
+    }
   }
-  throw new Error('Your browser does not support video.captureStream() for WebRTC streaming.');
+  const v = document.createElement('video');
+  return Boolean(
+    v.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"') === 'probably' ||
+      v.canPlayType('video/mp4; codecs="hev1.1.6.L93.B0"') === 'probably'
+  );
 }
 
 /**
- * Generates a video thumbnail data URL from a local video file without uploading it.
+ * Ensures host local mute/volume does not silence the Guest's WebRTC audio track.
+ * Uses Web Audio API split when available, with safe fallback to raw captureStream().
+ */
+export function ensureAudioRouting(videoEl, audioRoutingRef) {
+  if (!videoEl || audioRoutingRef.current?.el === videoEl) {
+    return audioRoutingRef.current;
+  }
+
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+
+    const ctx = new AudioCtx();
+    const source = ctx.createMediaElementSource(videoEl);
+    const localGain = ctx.createGain();
+    const streamDest = ctx.createMediaStreamDestination();
+
+    // Route 1: Host local speakers (respects local volume & mute independently)
+    source.connect(localGain);
+    localGain.connect(ctx.destination);
+
+    // Route 2: Unattenuated audio straight to WebRTC stream destination
+    source.connect(streamDest);
+
+    audioRoutingRef.current = {
+      el: videoEl,
+      ctx,
+      source,
+      localGain,
+      streamDest
+    };
+    return audioRoutingRef.current;
+  } catch {
+    return null;
+  }
+}
+
+export function setLocalAudioGain(audioRoutingRef, volume, muted) {
+  const routing = audioRoutingRef?.current;
+  if (!routing?.localGain) return false;
+  routing.localGain.gain.value = muted ? 0 : Math.max(0, Math.min(1, Number(volume ?? 1)));
+  return true;
+}
+
+export function resumeAudioContext(audioRoutingRef) {
+  const ctx = audioRoutingRef?.current?.ctx;
+  if (ctx && ctx.state === 'suspended') {
+    ctx.resume().catch(() => {});
+  }
+}
+
+/**
+ * Captures a MediaStream from the host's HTML5 <video> element playing a local file or live stream.
+ */
+export function captureVideoStream(videoEl, audioRoutingRef) {
+  if (!videoEl) return null;
+
+  let rawStream = null;
+  if (typeof videoEl.captureStream === 'function') {
+    rawStream = videoEl.captureStream();
+  } else if (typeof videoEl.mozCaptureStream === 'function') {
+    rawStream = videoEl.mozCaptureStream();
+  } else {
+    throw new Error('Your browser does not support video.captureStream() for WebRTC streaming.');
+  }
+
+  const routing = ensureAudioRouting(videoEl, audioRoutingRef);
+  if (routing?.streamDest?.stream) {
+    const videoTracks = rawStream.getVideoTracks();
+    const audioTracks = routing.streamDest.stream.getAudioTracks();
+    if (videoTracks.length > 0 || audioTracks.length > 0) {
+      return new MediaStream([...videoTracks, ...audioTracks]);
+    }
+  }
+
+  return rawStream;
+}
+
+/**
+ * Generates a video thumbnail data URL and reads basic metadata from a local video file without uploading it.
  */
 export function extractVideoMetadata(file) {
   return new Promise((resolve) => {
@@ -62,48 +161,75 @@ export function extractVideoMetadata(file) {
     tempVideo.muted = true;
     tempVideo.src = url;
 
+    let finished = false;
+    const fallbackResult = () => ({
+      title: file.name.replace(/\.[^/.]+$/, ''),
+      duration: 0,
+      size: file.size,
+      type: file.type || 'video/mp4',
+      thumbnail: null
+    });
+
     const cleanup = () => {
+      clearTimeout(timeoutId);
+      tempVideo.onloadedmetadata = null;
+      tempVideo.onseeked = null;
+      tempVideo.onerror = null;
+      tempVideo.removeAttribute('src');
+      tempVideo.load();
       URL.revokeObjectURL(url);
     };
 
+    const done = (result) => {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      resolve(result);
+    };
+
+    // Guard against unsupported containers (MKV/AVI/HEVC) hanging metadata read
+    const timeoutId = setTimeout(() => {
+      done({
+        ...fallbackResult(),
+        duration: isFinite(tempVideo.duration) ? tempVideo.duration || 0 : 0
+      });
+    }, 3500);
+
     tempVideo.onloadedmetadata = () => {
-      const duration = tempVideo.duration || 0;
-      const seekTime = Math.min(5, duration * 0.1);
-      tempVideo.currentTime = isFinite(seekTime) ? seekTime : 0;
+      const duration = isFinite(tempVideo.duration) ? tempVideo.duration || 0 : 0;
+      const seekTime = duration > 0 ? Math.min(5, duration * 0.1) : 0;
+      if (seekTime > 0) {
+        tempVideo.currentTime = seekTime;
+      } else {
+        done({ ...fallbackResult(), duration });
+      }
     };
 
     tempVideo.onseeked = () => {
       let thumbnail = null;
       try {
-        const canvas = document.createElement('canvas');
-        canvas.width = 320;
-        canvas.height = 180;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(tempVideo, 0, 0, canvas.width, canvas.height);
-        thumbnail = canvas.toDataURL('image/jpeg', 0.7);
+        if (tempVideo.videoWidth > 0 && tempVideo.videoHeight > 0) {
+          const canvas = document.createElement('canvas');
+          canvas.width = 320;
+          canvas.height = 180;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(tempVideo, 0, 0, canvas.width, canvas.height);
+          thumbnail = canvas.toDataURL('image/jpeg', 0.7);
+        }
       } catch {
         thumbnail = null;
       }
-      const result = {
+      done({
         title: file.name.replace(/\.[^/.]+$/, ''),
-        duration: tempVideo.duration || 0,
+        duration: isFinite(tempVideo.duration) ? tempVideo.duration || 0 : 0,
         size: file.size,
         type: file.type || 'video/mp4',
         thumbnail
-      };
-      cleanup();
-      resolve(result);
+      });
     };
 
     tempVideo.onerror = () => {
-      cleanup();
-      resolve({
-        title: file.name.replace(/\.[^/.]+$/, ''),
-        duration: 0,
-        size: file.size,
-        type: file.type || 'video/mp4',
-        thumbnail: null
-      });
+      done(fallbackResult());
     };
   });
 }

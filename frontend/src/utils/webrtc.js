@@ -36,7 +36,7 @@ export const FALLBACK_RTC_CONFIG = {
 
 export const QUALITY_TIERS = {
   high: { label: 'HD (8 Mbps)', maxBitrate: 8_000_000, scaleDown: 1 },
-  medium: { label: 'Balanced (3 Mbps)', maxBitrate: 3_000_000, scaleDown: 1 },
+  medium: { label: 'Balanced (2.5 Mbps)', maxBitrate: 2_500_000, scaleDown: 1.25 },
   low: { label: 'Smooth (1.5 Mbps)', maxBitrate: 1_500_000, scaleDown: 1.5 },
   saver: { label: 'Data Saver (750 kbps)', maxBitrate: 750_000, scaleDown: 2 }
 };
@@ -72,82 +72,29 @@ export function supportsNativeHevc() {
 }
 
 /**
- * Ensures host local mute/volume does not silence the Guest's WebRTC audio track.
- * Uses Web Audio API split when available, with safe fallback to raw captureStream().
+ * Captures a clock-locked MediaStream directly from the host's HTML5 <video> element.
+ * Keeping both video and audio tracks from the exact same captureStream() preserves
+ * Chromium's internal A/V synchronization and prevents lip-sync drift.
  */
-export function ensureAudioRouting(videoEl, audioRoutingRef) {
-  if (!videoEl || audioRoutingRef.current?.el === videoEl) {
-    return audioRoutingRef.current;
-  }
-
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return null;
-
-    const ctx = new AudioCtx();
-    const source = ctx.createMediaElementSource(videoEl);
-    const localGain = ctx.createGain();
-    const streamDest = ctx.createMediaStreamDestination();
-
-    // Route 1: Host local speakers (respects local volume & mute independently)
-    source.connect(localGain);
-    localGain.connect(ctx.destination);
-
-    // Route 2: Unattenuated audio straight to WebRTC stream destination
-    source.connect(streamDest);
-
-    audioRoutingRef.current = {
-      el: videoEl,
-      ctx,
-      source,
-      localGain,
-      streamDest
-    };
-    return audioRoutingRef.current;
-  } catch {
-    return null;
-  }
-}
-
-export function setLocalAudioGain(audioRoutingRef, volume, muted) {
-  const routing = audioRoutingRef?.current;
-  if (!routing?.localGain) return false;
-  routing.localGain.gain.value = muted ? 0 : Math.max(0, Math.min(1, Number(volume ?? 1)));
-  return true;
-}
-
-export function resumeAudioContext(audioRoutingRef) {
-  const ctx = audioRoutingRef?.current?.ctx;
-  if (ctx && ctx.state === 'suspended') {
-    ctx.resume().catch(() => {});
-  }
-}
-
-/**
- * Captures a MediaStream from the host's HTML5 <video> element playing a local file or live stream.
- */
-export function captureVideoStream(videoEl, audioRoutingRef) {
+export function captureVideoStream(videoEl) {
   if (!videoEl) return null;
 
-  let rawStream = null;
+  let stream = null;
   if (typeof videoEl.captureStream === 'function') {
-    rawStream = videoEl.captureStream();
+    stream = videoEl.captureStream();
   } else if (typeof videoEl.mozCaptureStream === 'function') {
-    rawStream = videoEl.mozCaptureStream();
+    stream = videoEl.mozCaptureStream();
   } else {
     throw new Error('Your browser does not support video.captureStream() for WebRTC streaming.');
   }
 
-  const routing = ensureAudioRouting(videoEl, audioRoutingRef);
-  if (routing?.streamDest?.stream) {
-    const videoTracks = rawStream.getVideoTracks();
-    const audioTracks = routing.streamDest.stream.getAudioTracks();
-    if (videoTracks.length > 0 || audioTracks.length > 0) {
-      return new MediaStream([...videoTracks, ...audioTracks]);
+  for (const track of stream.getVideoTracks()) {
+    if ('contentHint' in track) {
+      track.contentHint = 'motion';
     }
   }
 
-  return rawStream;
+  return stream;
 }
 
 /**
@@ -187,7 +134,6 @@ export function extractVideoMetadata(file) {
       resolve(result);
     };
 
-    // Guard against unsupported containers (MKV/AVI/HEVC) hanging metadata read
     const timeoutId = setTimeout(() => {
       done({
         ...fallbackResult(),

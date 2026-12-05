@@ -613,10 +613,11 @@ router.get('/:roomId/transcode-stream', async (req, res) => {
 
   const audioArgs =
     info.audioTracks.length > 0
-      ? ['-map', `0:a:${audioIdx}`, '-c:a', 'aac', '-b:a', '192k', '-ac', '2']
+      ? ['-map', `0:a:${audioIdx}`, '-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-af', 'aresample=async=1']
       : ['-an'];
 
   const args = [
+    '-fflags', '+genpts',
     '-rw_timeout', '30000000',
     '-seekable', '1',
     ...(startSec > 0 ? ['-ss', String(startSec)] : []),

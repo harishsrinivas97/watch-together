@@ -27,9 +27,7 @@ import {
   fetchRtcConfig,
   supportsNativeHevc,
   captureVideoStream,
-  extractVideoMetadata,
-  setLocalAudioGain,
-  resumeAudioContext
+  extractVideoMetadata
 } from '../utils/webrtc';
 import { createSourceBridgeClient } from '../utils/sourceBridge';
 import VideoPlayer from '../components/VideoPlayer';
@@ -87,7 +85,8 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
   const pcRef = useRef(null);
   const rtcConfigRef = useRef(FALLBACK_RTC_CONFIG);
   const iceQueueRef = useRef([]);
-  const audioRoutingRef = useRef(null);
+  const userMutedRef = useRef(false);
+  const guestAutoplayMutedRef = useRef(false);
   const bridgeClientRef = useRef(null);
   const localObjectUrlRef = useRef(null);
   const subtitleObjectUrlRef = useRef(null);
@@ -264,18 +263,31 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
       // Guest receives live MediaStream from Host
       pc.ontrack = (event) => {
         if (roleRef.current === 'guest' && videoRef.current) {
+          // Keep audio and video playout buffers aligned on mobile/desktop receivers
+          if (event.receiver && 'playoutDelayHint' in event.receiver) {
+            try {
+              event.receiver.playoutDelayHint = 0.15;
+            } catch {
+              // Ignore if unsupported
+            }
+          }
+
           const remoteStream = event.streams?.[0] || new MediaStream([event.track]);
-          if (videoRef.current.srcObject !== remoteStream) {
-            videoRef.current.srcObject = remoteStream;
+          const video = videoRef.current;
+          if (video.srcObject !== remoteStream) {
+            video.srcObject = remoteStream;
           }
           setStreamStatus('streaming');
-          if (isPlayingRef.current) {
-            videoRef.current.play().catch(() => {
-              videoRef.current.muted = true;
-              setMuted(true);
-              videoRef.current.play().catch(() => {});
-            });
-          }
+
+          // Always keep MediaStream decoder running on Guest so video never lags behind audio after pause/resume
+          const shouldMute = !isPlayingRef.current || userMutedRef.current;
+          video.muted = shouldMute;
+          video.play().catch(() => {
+            video.muted = true;
+            guestAutoplayMutedRef.current = true;
+            setMuted(true);
+            video.play().catch(() => {});
+          });
         }
       };
 
@@ -294,13 +306,13 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
 
       try {
         isOfferingRef.current = true;
-        const stream = captureVideoStream(videoRef.current, audioRoutingRef);
+        const stream = captureVideoStream(videoRef.current);
         if (!stream || stream.getTracks().length === 0) {
           isOfferingRef.current = false;
           return;
         }
 
-        // Fast track swap without dropping connection if peer connection is already live and track kinds match
+        // Skip redundant work if PC is already connected with the exact same tracks
         const existingPc = pcRef.current;
         if (!forceRenegotiate && existingPc && existingPc.connectionState === 'connected') {
           const senders = existingPc.getSenders();
@@ -309,16 +321,10 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
           const videoSender = senders.find((s) => s.track?.kind === 'video');
           const audioSender = senders.find((s) => s.track?.kind === 'audio');
 
-          const canReplace =
-            (!newVideoTrack || videoSender) && (!newAudioTrack || audioSender);
-
-          if (canReplace) {
-            if (newVideoTrack && videoSender && videoSender.track !== newVideoTrack) {
-              await videoSender.replaceTrack(newVideoTrack);
-            }
-            if (newAudioTrack && audioSender && audioSender.track !== newAudioTrack) {
-              await audioSender.replaceTrack(newAudioTrack);
-            }
+          if (
+            (!newVideoTrack || videoSender?.track === newVideoTrack) &&
+            (!newAudioTrack || audioSender?.track === newAudioTrack)
+          ) {
             isOfferingRef.current = false;
             return;
           }
@@ -461,7 +467,6 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
         setPausedForPartner(false);
         const video = videoRef.current;
         if (video) {
-          resumeAudioContext(audioRoutingRef);
           video.play().catch(() => {});
           setIsPlaying(true);
           const liveTime = transcodeOffsetRef.current + video.currentTime;
@@ -700,17 +705,33 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
             pausedForPeerBufferRef.current = false;
             setPausedForPartner(false);
             setIsPlaying(true);
-            try {
-              resumeAudioContext(audioRoutingRef);
-              await video.play();
-            } catch {
-              video.muted = true;
-              setMuted(true);
-              await video.play().catch(() => {});
+            if (roleRef.current === 'guest') {
+              video.muted = userMutedRef.current || guestAutoplayMutedRef.current;
+              if (video.paused && video.srcObject) {
+                video.play().catch(() => {
+                  video.muted = true;
+                  guestAutoplayMutedRef.current = true;
+                  setMuted(true);
+                  video.play().catch(() => {});
+                });
+              }
+            } else {
+              try {
+                await video.play();
+              } catch {
+                video.muted = true;
+                setMuted(true);
+                await video.play().catch(() => {});
+              }
             }
           } else {
             setIsPlaying(false);
-            video.pause();
+            if (roleRef.current === 'guest') {
+              // Keep Guest MediaStream video decoder alive & muted when paused to avoid mobile A/V desync
+              video.muted = true;
+            } else {
+              video.pause();
+            }
             if (isBufferingRef.current) {
               isBufferingRef.current = false;
               setIsBuffering(false);
@@ -724,11 +745,10 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
             setCurrentTime(hostTime);
             setIsPlaying(hostPlaying);
             setPlaybackRate(hostRate);
-            if (videoRef.current) {
-              if (hostPlaying && videoRef.current.paused && videoRef.current.srcObject) {
+            if (videoRef.current && videoRef.current.srcObject) {
+              videoRef.current.muted = !hostPlaying || userMutedRef.current || guestAutoplayMutedRef.current;
+              if (videoRef.current.paused) {
                 videoRef.current.play().catch(() => {});
-              } else if (!hostPlaying && !videoRef.current.paused) {
-                videoRef.current.pause();
               }
             }
           }
@@ -781,9 +801,6 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
       bridgeClientRef.current?.abortAll();
       if (localObjectUrlRef.current) URL.revokeObjectURL(localObjectUrlRef.current);
       if (subtitleObjectUrlRef.current) URL.revokeObjectURL(subtitleObjectUrlRef.current);
-      if (audioRoutingRef.current?.ctx) {
-        audioRoutingRef.current.ctx.close().catch(() => {});
-      }
       if (pcRef.current) pcRef.current.close();
       if (socketRef.current) socketRef.current.disconnect();
     };
@@ -934,7 +951,6 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
       canPlayHandlerRef.current = null;
       setTranscodeStatus(null);
       if (autoPlayAfterLoad) {
-        resumeAudioContext(audioRoutingRef);
         video.play().catch(() => {});
       }
     };
@@ -1072,7 +1088,6 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
       if (video.paused) {
         pausedForPeerBufferRef.current = false;
         setPausedForPartner(false);
-        resumeAudioContext(audioRoutingRef);
         try {
           await video.play();
         } catch {
@@ -1101,10 +1116,22 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
         });
       }
     } else {
+      // On mobile, first tap after autoplay-mute should unmute cleanly instead of pausing host
+      if (guestAutoplayMutedRef.current) {
+        guestAutoplayMutedRef.current = false;
+        userMutedRef.current = false;
+        setMuted(false);
+        video.muted = !isPlaying;
+        video.play().catch(() => {});
+        return;
+      }
+
       const nextPlaying = !isPlaying;
       setIsPlaying(nextPlaying);
-      if (nextPlaying) video.play().catch(() => {});
-      else video.pause();
+      video.muted = !nextPlaying || userMutedRef.current;
+      if (video.paused && video.srcObject) {
+        video.play().catch(() => {});
+      }
 
       socketRef.current?.emit('sync-playback', {
         action: nextPlaying ? 'play' : 'pause',
@@ -1250,24 +1277,25 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
   const handleVolumeChange = (val) => {
     setVolume(val);
     const nextMuted = val === 0;
+    userMutedRef.current = nextMuted;
+    guestAutoplayMutedRef.current = false;
     setMuted(nextMuted);
-    if (role === 'host' && setLocalAudioGain(audioRoutingRef, val, nextMuted)) {
-      return;
-    }
     if (videoRef.current) {
       videoRef.current.volume = val;
-      videoRef.current.muted = nextMuted;
+      videoRef.current.muted = role === 'guest' ? !isPlayingRef.current || nextMuted : nextMuted;
     }
   };
 
   const handleToggleMute = () => {
     const nextMuted = !muted;
+    userMutedRef.current = nextMuted;
+    guestAutoplayMutedRef.current = false;
     setMuted(nextMuted);
-    if (role === 'host' && setLocalAudioGain(audioRoutingRef, volume, nextMuted)) {
-      return;
-    }
     if (videoRef.current) {
-      videoRef.current.muted = nextMuted;
+      videoRef.current.muted = role === 'guest' ? !isPlayingRef.current || nextMuted : nextMuted;
+    }
+    if (role === 'host' && nextMuted) {
+      showToast('Host muted (unmute when watching so your friend hears audio)');
     }
   };
 
@@ -1318,7 +1346,6 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
     if (role !== 'host' || !videoRef.current) return;
     pausedForPeerBufferRef.current = false;
     setPausedForPartner(false);
-    resumeAudioContext(audioRoutingRef);
     videoRef.current.play().catch(() => {});
     setIsPlaying(true);
     socketRef.current?.emit('sync-playback', {

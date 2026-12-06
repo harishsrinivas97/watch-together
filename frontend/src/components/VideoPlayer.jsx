@@ -324,36 +324,6 @@ export default function VideoPlayer({
         </div>
       )}
 
-      {/* Floating Out-of-Sync Banner (shows whenever Host and Friend are > 3s apart) */}
-      {movieMeta && partnerConnected && Math.abs(driftSeconds) > 3 && (
-        <div className="absolute left-4 top-4 z-30 flex flex-wrap items-center gap-2 rounded-full border border-amber-500/50 bg-black/85 px-3.5 py-1.5 text-xs font-medium text-amber-200 shadow-xl backdrop-blur-md">
-          <span>
-            {driftSeconds < 0
-              ? `${formatTime(Math.abs(driftSeconds))} behind ${isHost ? 'friend' : 'host'}`
-              : `${formatTime(Math.abs(driftSeconds))} ahead of ${isHost ? 'friend' : 'host'}`}
-          </span>
-          {onSyncToPartner && (
-            <button
-              type="button"
-              onClick={onSyncToPartner}
-              className="inline-flex items-center gap-1 rounded-full bg-purple-600 px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:bg-purple-500"
-            >
-              <RefreshCw className="h-3 w-3" />
-              {isHost ? 'Sync to Friend' : 'Sync to Host'}
-            </button>
-          )}
-          {isHost && onPullPartnerToMe && (
-            <button
-              type="button"
-              onClick={onPullPartnerToMe}
-              className="inline-flex items-center gap-1 rounded-full border border-white/20 bg-white/10 px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:bg-white/20"
-            >
-              Pull Friend
-            </button>
-          )}
-        </div>
-      )}
-
       {/* Click to Unmute Pill when browser autoplay muted the stream */}
       {isPlaying && muted && movieMeta && (
         <button
@@ -507,21 +477,35 @@ export default function VideoPlayer({
               </div>
             )}
 
-            {/* Quick Sync Button inside Player Bar (works in fullscreen too) */}
+            {/* Quick Sync Buttons inside Player Bar (auto-hides with controls; never covers movie) */}
             {movieMeta && partnerConnected && onSyncToPartner && (
-              <button
-                type="button"
-                onClick={onSyncToPartner}
-                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
-                  Math.abs(driftSeconds) > 3
-                    ? 'border-amber-400/60 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
-                    : 'border-white/10 bg-white/5 text-zinc-200 hover:bg-white/15'
-                }`}
-                title={isHost ? 'Jump to Friend timestamp' : 'Sync with Host timestamp'}
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">{isHost ? 'Sync' : 'Sync'}</span>
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={onSyncToPartner}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                    Math.abs(driftSeconds) >= 8
+                      ? 'border-amber-400/60 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+                      : 'border-white/10 bg-white/5 text-zinc-200 hover:bg-white/15'
+                  }`}
+                  title={isHost ? 'Jump to Friend timestamp' : 'Sync with Host timestamp'}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">
+                    Sync{Math.abs(driftSeconds) >= 8 ? ` (${formatTime(Math.abs(Math.round(driftSeconds)))})` : ''}
+                  </span>
+                </button>
+                {isHost && onPullPartnerToMe && Math.abs(driftSeconds) >= 8 && (
+                  <button
+                    type="button"
+                    onClick={onPullPartnerToMe}
+                    className="hidden rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2 py-1.5 text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/25 sm:inline-flex"
+                    title="Pull Friend to your current timestamp"
+                  >
+                    Pull
+                  </button>
+                )}
+              </div>
             )}
 
             {/* Lip-Sync Audio Offset Calibrator */}

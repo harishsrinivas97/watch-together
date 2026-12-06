@@ -81,7 +81,7 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
   const [streamStatus, setStreamStatus] = useState('idle'); // 'idle' | 'connecting' | 'streaming' | 'disconnected'
   const [transportMode, setTransportMode] = useState('idle');
   const [preferredMode, setPreferredMode] = useState('auto'); // 'auto' | 'p2p-file' | 'shared-fmp4' | 'webrtc-stream'
-  const [partnerTime, setPartnerTime] = useState(null);
+  const [measuredDrift, setMeasuredDrift] = useState(0);
   const [audioDelayMs, setAudioDelayMs] = useState(0);
   const [streamStats, setStreamStats] = useState(null);
   const [streamQuality, setStreamQuality] = useState('auto');
@@ -756,11 +756,11 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
             if (transportModeRef.current !== 'shared-fmp4') {
               setStreamStatus('idle');
             }
-            setPartnerTime(null);
+            setMeasuredDrift(0);
             pausedForPeerBufferRef.current = false;
             setPausedForPartner(false);
           } else if (leftRole === 'host') {
-            setPartnerTime(null);
+            setMeasuredDrift(0);
           }
         });
 
@@ -827,7 +827,7 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
           setMovieMeta(meta);
           setDuration(meta.duration || 0);
           setCurrentTime(0);
-          setPartnerTime(0);
+          setMeasuredDrift(0);
           setIsPlaying(false);
           setIsBuffering(false);
           isBufferingRef.current = false;
@@ -988,18 +988,21 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
           if (roleRef.current !== 'guest' || !videoRef.current) return;
           const video = videoRef.current;
 
-          setPartnerTime(hostTime);
           setIsPlaying(hostPlaying);
           setPlaybackRate(hostRate);
 
           if (transportModeRef.current === 'webrtc-stream') {
             setCurrentTime(hostTime);
+            setMeasuredDrift(0);
             if (video.srcObject) {
               video.muted = !hostPlaying || userMutedRef.current || guestAutoplayMutedRef.current || Boolean(audioDelayGraphRef.current);
               if (video.paused) video.play().catch(() => {});
             }
             return;
           }
+
+          const guestLiveAtBeat = transcodeOffsetRef.current + (video.currentTime || 0);
+          setMeasuredDrift(guestLiveAtBeat - Number(hostTime || 0));
 
           if (hostPlaying && video.paused && video.readyState >= 3) {
             video.muted = userMutedRef.current || guestAutoplayMutedRef.current;
@@ -1033,10 +1036,11 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
           }
         });
 
-        // Guest sends live position so Host can see drift and click Sync to Friend
+        // Guest sends live position so Host measures real drift cleanly at heartbeat arrival
         socket.on('guest-heartbeat', ({ currentTime: gTime }) => {
-          if (roleRef.current === 'host') {
-            setPartnerTime(gTime);
+          if (roleRef.current === 'host' && videoRef.current) {
+            const hostLiveAtBeat = transcodeOffsetRef.current + (videoRef.current.currentTime || 0);
+            setMeasuredDrift(hostLiveAtBeat - Number(gTime || 0));
           }
         });
 
@@ -1074,7 +1078,7 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
           if (!video) return;
           const targetTime = Math.max(0, Number(state.currentTime || 0));
 
-          setPartnerTime(targetTime);
+          setMeasuredDrift(0);
           setCurrentTime(targetTime);
           setPlaybackRate(state.playbackRate || 1);
           setIsPlaying(Boolean(state.isPlaying));
@@ -1140,7 +1144,7 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
           const video = videoRef.current;
           const targetTime = Math.max(0, Number(state.currentTime || 0));
           setCurrentTime(targetTime);
-          setPartnerTime(targetTime);
+          setMeasuredDrift(0);
           setIsPlaying(Boolean(state.isPlaying));
           setPlaybackRate(state.playbackRate || 1);
 
@@ -2009,7 +2013,7 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
 
   const peerBuffering = role === 'host' ? participants.guest?.buffering : participants.host?.buffering;
   const partnerConnected = Boolean(role === 'host' ? participants.guest?.connected : participants.host?.connected);
-  const driftSeconds = partnerConnected && partnerTime !== null && movieMeta ? currentTime - partnerTime : 0;
+  const driftSeconds = partnerConnected && movieMeta ? measuredDrift : 0;
   const streamBadgeLabel =
     transportMode === 'p2p-file' && streamStatus === 'streaming'
       ? 'P2P Direct File (Exact Sync)'
@@ -2143,7 +2147,7 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
                       type="button"
                       onClick={handleSyncToPartner}
                       className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
-                        Math.abs(driftSeconds) > 3
+                        Math.abs(driftSeconds) >= 8
                           ? 'border-amber-400/50 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
                           : 'border-indigo-500/30 bg-indigo-500/15 text-indigo-200 hover:bg-indigo-500/25'
                       }`}
@@ -2152,7 +2156,7 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
                       <RefreshCw className="h-3.5 w-3.5" />
                       <span>
                         Sync to Friend
-                        {Math.abs(driftSeconds) > 3 ? ` (${formatTime(Math.abs(Math.round(driftSeconds)))})` : ''}
+                        {Math.abs(driftSeconds) >= 8 ? ` (${formatTime(Math.abs(Math.round(driftSeconds)))})` : ''}
                       </span>
                     </button>
                     <button
@@ -2170,7 +2174,7 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
                       type="button"
                       onClick={handleSyncToPartner}
                       className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
-                        Math.abs(driftSeconds) > 3
+                        Math.abs(driftSeconds) >= 8
                           ? 'border-amber-400/60 bg-amber-500/25 text-amber-100 hover:bg-amber-500/35'
                           : 'border-indigo-500/40 bg-indigo-500/20 text-indigo-100 hover:bg-indigo-500/30'
                       }`}
@@ -2179,7 +2183,7 @@ export default function MovieRoomPage({ roomId, inviteToken, onExitRoom }) {
                       <RefreshCw className="h-3.5 w-3.5" />
                       <span>
                         Sync to Host
-                        {Math.abs(driftSeconds) > 3
+                        {Math.abs(driftSeconds) >= 8
                           ? ` (${formatTime(Math.abs(Math.round(driftSeconds)))} ${driftSeconds < 0 ? 'behind' : 'ahead'})`
                           : ''}
                       </span>

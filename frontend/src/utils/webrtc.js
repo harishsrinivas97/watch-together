@@ -36,8 +36,8 @@ export const FALLBACK_RTC_CONFIG = {
 
 export const QUALITY_TIERS = {
   high: { label: 'HD (8 Mbps)', maxBitrate: 8_000_000, scaleDown: 1 },
-  medium: { label: 'Balanced (2.5 Mbps)', maxBitrate: 2_500_000, scaleDown: 1.25 },
-  low: { label: 'Smooth (1.5 Mbps)', maxBitrate: 1_500_000, scaleDown: 1.5 },
+  medium: { label: 'Balanced (1.8 Mbps)', maxBitrate: 1_800_000, scaleDown: 1.5 },
+  low: { label: 'Smooth (1.2 Mbps)', maxBitrate: 1_200_000, scaleDown: 1.75 },
   saver: { label: 'Data Saver (750 kbps)', maxBitrate: 750_000, scaleDown: 2 }
 };
 

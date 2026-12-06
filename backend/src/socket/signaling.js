@@ -409,6 +409,67 @@ function setupSocketIO(io) {
       socket.to(currentRoomId).emit('sync-heartbeat', roomState.playbackState);
     });
 
+    // Guest periodic timestamp heartbeat so host sees friend's live position and drift
+    socket.on('guest-heartbeat', ({ currentTime, isPlaying }) => {
+      if (!currentRoomId || currentRole !== 'guest') return;
+      const roomState = activeRooms.get(currentRoomId);
+      if (!roomState) return;
+
+      roomState.guestPlayback = {
+        isPlaying: Boolean(isPlaying),
+        currentTime: Number(currentTime || 0),
+        updatedAt: Date.now()
+      };
+
+      socket.to(currentRoomId).emit('guest-heartbeat', roomState.guestPlayback);
+    });
+
+    // Bidirectional Sync Button signaling (Friend -> Host, Host -> Friend, or Pull Friend)
+    socket.on('request-sync', ({ mode = 'sync-to-partner', currentTime, isPlaying, playbackRate } = {}) => {
+      if (!currentRoomId) return;
+      if (mode === 'pull-partner') {
+        socket.to(currentRoomId).emit('force-sync-to-peer', {
+          currentTime: Number(currentTime || 0),
+          isPlaying: Boolean(isPlaying),
+          playbackRate: Number(playbackRate || 1),
+          senderRole: currentRole,
+          senderName: socket.user.username
+        });
+      } else {
+        socket.to(currentRoomId).emit('sync-requested', {
+          requesterRole: currentRole,
+          requesterName: socket.user.username
+        });
+      }
+    });
+
+    socket.on('sync-now-state', ({ currentTime, isPlaying, playbackRate, transcodeState, p2pFileMeta }) => {
+      if (!currentRoomId) return;
+      const roomState = activeRooms.get(currentRoomId);
+      if (!roomState) return;
+
+      const payload = {
+        currentTime: Number(currentTime || 0),
+        isPlaying: Boolean(isPlaying),
+        playbackRate: Number(playbackRate || 1),
+        transcodeState: transcodeState || null,
+        p2pFileMeta: p2pFileMeta || null,
+        senderRole: currentRole,
+        senderName: socket.user.username
+      };
+
+      if (currentRole === 'host') {
+        roomState.playbackState = {
+          isPlaying: payload.isPlaying,
+          currentTime: payload.currentTime,
+          playbackRate: payload.playbackRate,
+          updatedAt: Date.now()
+        };
+      }
+
+      socket.to(currentRoomId).emit('sync-now-state', payload);
+    });
+
     // Buffering status synchronization
     socket.on('buffering-status', ({ buffering }) => {
       if (!currentRoomId) return;

@@ -17,7 +17,9 @@ import {
   Check,
   Upload,
   Languages,
-  Monitor
+  Monitor,
+  RefreshCw,
+  SlidersHorizontal
 } from 'lucide-react';
 import { formatTime } from '../utils/api';
 
@@ -49,6 +51,12 @@ export default function VideoPlayer({
   subtitleLoading = false,
   theaterMode = false,
   isCrossOriginStream = false,
+  driftSeconds = 0,
+  partnerConnected = false,
+  audioDelayMs = 0,
+  onChangeAudioDelay,
+  onSyncToPartner,
+  onPullPartnerToMe,
   onToggleTheaterMode,
   onSelectAudioTrack,
   onSelectEmbeddedSubtitle,
@@ -75,6 +83,7 @@ export default function VideoPlayer({
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
   const [showAudioMenu, setShowAudioMenu] = useState(false);
   const [showSubMenu, setShowSubMenu] = useState(false);
+  const [showLipSyncMenu, setShowLipSyncMenu] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [isSeeking, setIsSeeking] = useState(false);
   const [seekPreviewTime, setSeekPreviewTime] = useState(0);
@@ -105,6 +114,7 @@ export default function VideoPlayer({
         setShowSpeedMenu(false);
         setShowAudioMenu(false);
         setShowSubMenu(false);
+        setShowLipSyncMenu(false);
       }
     };
     document.addEventListener('mousedown', onDocClick);
@@ -130,6 +140,7 @@ export default function VideoPlayer({
         setShowSpeedMenu(false);
         setShowAudioMenu(false);
         setShowSubMenu(false);
+        setShowLipSyncMenu(false);
         return;
       }
 
@@ -313,6 +324,36 @@ export default function VideoPlayer({
         </div>
       )}
 
+      {/* Floating Out-of-Sync Banner (shows whenever Host and Friend are > 3s apart) */}
+      {movieMeta && partnerConnected && Math.abs(driftSeconds) > 3 && (
+        <div className="absolute left-4 top-4 z-30 flex flex-wrap items-center gap-2 rounded-full border border-amber-500/50 bg-black/85 px-3.5 py-1.5 text-xs font-medium text-amber-200 shadow-xl backdrop-blur-md">
+          <span>
+            {driftSeconds < 0
+              ? `${formatTime(Math.abs(driftSeconds))} behind ${isHost ? 'friend' : 'host'}`
+              : `${formatTime(Math.abs(driftSeconds))} ahead of ${isHost ? 'friend' : 'host'}`}
+          </span>
+          {onSyncToPartner && (
+            <button
+              type="button"
+              onClick={onSyncToPartner}
+              className="inline-flex items-center gap-1 rounded-full bg-purple-600 px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:bg-purple-500"
+            >
+              <RefreshCw className="h-3 w-3" />
+              {isHost ? 'Sync to Friend' : 'Sync to Host'}
+            </button>
+          )}
+          {isHost && onPullPartnerToMe && (
+            <button
+              type="button"
+              onClick={onPullPartnerToMe}
+              className="inline-flex items-center gap-1 rounded-full border border-white/20 bg-white/10 px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:bg-white/20"
+            >
+              Pull Friend
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Click to Unmute Pill when browser autoplay muted the stream */}
       {isPlaying && muted && movieMeta && (
         <button
@@ -466,6 +507,73 @@ export default function VideoPlayer({
               </div>
             )}
 
+            {/* Quick Sync Button inside Player Bar (works in fullscreen too) */}
+            {movieMeta && partnerConnected && onSyncToPartner && (
+              <button
+                type="button"
+                onClick={onSyncToPartner}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                  Math.abs(driftSeconds) > 3
+                    ? 'border-amber-400/60 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+                    : 'border-white/10 bg-white/5 text-zinc-200 hover:bg-white/15'
+                }`}
+                title={isHost ? 'Jump to Friend timestamp' : 'Sync with Host timestamp'}
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">{isHost ? 'Sync' : 'Sync'}</span>
+              </button>
+            )}
+
+            {/* Lip-Sync Audio Offset Calibrator */}
+            {movieMeta && onChangeAudioDelay && (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowLipSyncMenu((s) => !s);
+                    setShowAudioMenu(false);
+                    setShowSpeedMenu(false);
+                    setShowSubMenu(false);
+                  }}
+                  className={`rounded-lg p-2 transition hover:bg-white/10 ${
+                    audioDelayMs > 0 ? 'text-purple-400' : 'text-zinc-300 hover:text-white'
+                  }`}
+                  title="Audio Lip-Sync Delay"
+                >
+                  <SlidersHorizontal className="h-4 w-4" />
+                </button>
+                {showLipSyncMenu && (
+                  <div className="absolute bottom-10 right-0 z-30 w-56 rounded-xl border border-white/10 bg-[#141422] p-3 shadow-xl">
+                    <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold text-zinc-300">
+                      <span>Audio Lip-Sync Delay</span>
+                      <span className="font-mono text-purple-300">{audioDelayMs} ms</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1000}
+                      step={50}
+                      value={audioDelayMs}
+                      onChange={(e) => onChangeAudioDelay(Number(e.target.value))}
+                      className="w-full cursor-pointer accent-purple-500"
+                    />
+                    <div className="mt-1.5 flex items-center justify-between text-[10px] text-zinc-400">
+                      <span>0 ms (Default)</span>
+                      {audioDelayMs > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => onChangeAudioDelay(0)}
+                          className="text-purple-300 hover:underline"
+                        >
+                          Reset
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Audio Language Selector */}
             {movieMeta && (
               <div className="relative">
@@ -475,6 +583,7 @@ export default function VideoPlayer({
                     setShowAudioMenu((s) => !s);
                     setShowSpeedMenu(false);
                     setShowSubMenu(false);
+                    setShowLipSyncMenu(false);
                   }}
                   className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
                     audioTracks.length > 0
@@ -532,6 +641,7 @@ export default function VideoPlayer({
                   setShowSpeedMenu((s) => !s);
                   setShowAudioMenu(false);
                   setShowSubMenu(false);
+                  setShowLipSyncMenu(false);
                 }}
                 className="rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs font-semibold text-zinc-200 transition hover:bg-white/15"
                 title="Playback Speed"
@@ -566,6 +676,7 @@ export default function VideoPlayer({
                   setShowSubMenu((s) => !s);
                   setShowAudioMenu(false);
                   setShowSpeedMenu(false);
+                  setShowLipSyncMenu(false);
                 }}
                 className={`rounded-lg p-2 transition hover:bg-white/10 ${
                   subtitleUrl ? 'text-purple-400' : 'text-zinc-300 hover:text-white'

@@ -600,6 +600,8 @@ router.get('/:roomId/transcode-stream', async (req, res) => {
   const canCopyH264 = info.videoCodec === 'h264' && isEightBitPixFmt(info.pixFmt);
   const canCopyHevc = allowHevcCopy && info.videoCodec === 'hevc' && isEightBitPixFmt(info.pixFmt);
   const canCopyVideo = canCopyH264 || canCopyHevc;
+  const selectedAudio = info.audioTracks[audioIdx];
+  const canCopyAudio = canCopyVideo && selectedAudio?.codec === 'aac';
 
   const isLowCpuServer = os.cpus().length <= 2 || Boolean(process.env.RENDER || process.env.LOW_CPU_MODE === 'true');
 
@@ -611,12 +613,12 @@ router.get('/:roomId/transcode-stream', async (req, res) => {
         '-c:v', 'libx264',
         '-preset', 'ultrafast',
         '-tune', 'zerolatency',
-        '-crf', '23',
-        '-maxrate', '3500k',
-        '-bufsize', '6M',
+        '-crf', '24',
+        '-maxrate', '1600k',
+        '-bufsize', '3M',
         '-g', '48',
         '-pix_fmt', 'yuv420p',
-        '-vf', "scale='min(1280,iw)':-2"
+        '-vf', "scale='min(854,iw)':-2"
       ]
     : [
         '-threads', '0',
@@ -632,24 +634,26 @@ router.get('/:roomId/transcode-stream', async (req, res) => {
 
   const audioArgs =
     info.audioTracks.length > 0
-      ? ['-map', `0:a:${audioIdx}`, '-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-af', 'aresample=async=1']
+      ? canCopyAudio
+        ? ['-map', `0:a:${audioIdx}`, '-c:a', 'copy']
+        : ['-map', `0:a:${audioIdx}`, '-c:a', 'aac', '-b:a', '192k', '-ac', '2']
       : ['-an'];
 
   const streamKey = `${startSec}:${audioIdx}:${canCopyVideo ? 'copy' : 'x264'}`;
   let session = roomStreams.get(roomId);
 
-  // If a different timestamp/track is requested, replace the previous shared FFmpeg stream
-  if (session && (session.streamKey !== streamKey || session.ended)) {
+  // If a different timestamp/track or explicit refresh is requested, replace the previous shared FFmpeg stream
+  if (session && (session.streamKey !== streamKey || session.ended || req.query.refresh === '1')) {
     killRoomProcess(roomId);
     session = null;
   }
 
   if (!session) {
     const args = [
-      '-fflags', '+genpts',
       '-rw_timeout', '30000000',
       '-seekable', '1',
       ...(startSec > 0 ? ['-ss', String(startSec)] : []),
+      ...(startSec > 0 && canCopyVideo ? ['-noaccurate_seek'] : []),
       '-i', info.sourceUrl,
       '-map', `0:${info.videoStreamIndex}`,
       ...audioArgs,

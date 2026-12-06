@@ -28,9 +28,9 @@ const router = express.Router();
 
 const transcodeDir = path.join(__dirname, '../../uploads/transcode');
 
-// Track active media metadata and ffmpeg processes per room (0 bytes movie storage on disk)
+// Track active media metadata and shared fMP4 broadcast sessions per room (0 bytes movie storage on disk)
 const roomMediaInfo = new Map(); // roomId -> { bridgeId, sourceUrl, duration, videoCodec, pixFmt, width, height, videoStreamIndex, audioTracks, subtitleTracks, cachedSubtitles }
-const roomProcesses = new Map(); // roomId -> ChildProcess
+const roomStreams = new Map(); // roomId -> { streamKey, ff, initChunks, initChunksBytes, subscribers, ended, errorMsg, cleanupTimer }
 
 const LANG_MAP = {
   tam: 'Tamil',
@@ -324,15 +324,34 @@ function isNativeBrowserCandidate(fileName, mediaInfo) {
 
 function killRoomProcess(roomId) {
   const key = String(roomId || '').toUpperCase();
-  const proc = roomProcesses.get(key);
-  if (proc && !proc.killed) {
+  const session = roomStreams.get(key);
+  if (!session) return;
+
+  if (session.cleanupTimer) {
+    clearTimeout(session.cleanupTimer);
+    session.cleanupTimer = null;
+  }
+  session.ended = true;
+  if (session.ff && !session.ff.killed) {
     try {
-      proc.kill('SIGKILL');
+      session.ff.kill('SIGKILL');
     } catch {
       // Ignore already exited
     }
   }
-  roomProcesses.delete(key);
+  for (const sub of session.subscribers) {
+    sub.closed = true;
+    if (!sub.res.writableEnded) {
+      try {
+        sub.res.end();
+      } catch {
+        // Ignore
+      }
+    }
+  }
+  session.subscribers.clear();
+  session.initChunks = [];
+  roomStreams.delete(key);
 }
 
 function cleanupRoomTranscode(roomId) {
@@ -348,7 +367,7 @@ function cleanupRoomTranscode(roomId) {
 }
 
 function shutdownAllTranscodes() {
-  for (const key of Array.from(roomProcesses.keys())) {
+  for (const key of Array.from(roomStreams.keys())) {
     cleanupRoomTranscode(key);
   }
   for (const key of Array.from(roomMediaInfo.keys())) {
@@ -616,99 +635,190 @@ router.get('/:roomId/transcode-stream', async (req, res) => {
       ? ['-map', `0:a:${audioIdx}`, '-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-af', 'aresample=async=1']
       : ['-an'];
 
-  const args = [
-    '-fflags', '+genpts',
-    '-rw_timeout', '30000000',
-    '-seekable', '1',
-    ...(startSec > 0 ? ['-ss', String(startSec)] : []),
-    '-i', info.sourceUrl,
-    '-map', `0:${info.videoStreamIndex}`,
-    ...audioArgs,
-    ...videoArgs,
-    '-avoid_negative_ts', 'make_zero',
-    '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
-    '-frag_duration', '500000',
-    '-f', 'mp4',
-    'pipe:1'
-  ];
+  const streamKey = `${startSec}:${audioIdx}:${canCopyVideo ? 'copy' : 'x264'}`;
+  let session = roomStreams.get(roomId);
 
-  killRoomProcess(roomId);
+  // If a different timestamp/track is requested, replace the previous shared FFmpeg stream
+  if (session && (session.streamKey !== streamKey || session.ended)) {
+    killRoomProcess(roomId);
+    session = null;
+  }
 
-  const ff = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-  roomProcesses.set(roomId, ff);
+  if (!session) {
+    const args = [
+      '-fflags', '+genpts',
+      '-rw_timeout', '30000000',
+      '-seekable', '1',
+      ...(startSec > 0 ? ['-ss', String(startSec)] : []),
+      '-i', info.sourceUrl,
+      '-map', `0:${info.videoStreamIndex}`,
+      ...audioArgs,
+      ...videoArgs,
+      '-avoid_negative_ts', 'make_zero',
+      '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+      '-frag_duration', '500000',
+      '-f', 'mp4',
+      'pipe:1'
+    ];
 
-  let headersSent = false;
-  let clientClosed = false;
-  let stderrTail = '';
+    const ff = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    session = {
+      streamKey,
+      ff,
+      canCopyVideo,
+      hasFirstChunk: false,
+      initChunks: [],
+      initChunksBytes: 0,
+      subscribers: new Set(),
+      ended: false,
+      errorMsg: null,
+      stderrTail: '',
+      cleanupTimer: null
+    };
+    roomStreams.set(roomId, session);
 
-  ff.stdout.on('data', (chunk) => {
-    if (clientClosed || res.destroyed) return;
-    if (!headersSent) {
-      headersSent = true;
-      res.writeHead(200, {
-        'Content-Type': 'video/mp4',
-        'Cache-Control': 'no-store, no-cache',
-        'Access-Control-Allow-Origin': req.headers.origin || '*',
-        'Access-Control-Allow-Credentials': 'true',
-        'Access-Control-Expose-Headers': 'X-Video-Mode',
-        'Cross-Origin-Resource-Policy': 'cross-origin',
-        'X-Video-Mode': canCopyVideo ? 'copy' : 'transcode'
-      });
+    const checkFlowControl = () => {
+      if (session.ended || ff.killed) return;
+      const activeSubs = Array.from(session.subscribers).filter((s) => !s.closed);
+      if (activeSubs.length > 0 && activeSubs.every((s) => s.paused)) {
+        ff.stdout.pause();
+      } else {
+        ff.stdout.resume();
+      }
+    };
+    session.checkFlowControl = checkFlowControl;
+
+    ff.stdout.on('data', (chunk) => {
+      if (session.ended) return;
+      session.hasFirstChunk = true;
+
+      if (session.initChunksBytes < 12 * 1024 * 1024) {
+        session.initChunks.push(chunk);
+        session.initChunksBytes += chunk.length;
+      }
+
+      for (const sub of session.subscribers) {
+        if (sub.closed || sub.res.destroyed) continue;
+        if (!sub.headersSent) {
+          sub.headersSent = true;
+          sub.res.writeHead(200, {
+            'Content-Type': 'video/mp4',
+            'Cache-Control': 'no-store, no-cache',
+            'Access-Control-Allow-Origin': sub.origin || '*',
+            'Access-Control-Allow-Credentials': 'true',
+            'Access-Control-Expose-Headers': 'X-Video-Mode',
+            'Cross-Origin-Resource-Policy': 'cross-origin',
+            'X-Video-Mode': canCopyVideo ? 'copy' : 'transcode'
+          });
+        }
+        const ok = sub.res.write(chunk);
+        if (!ok) {
+          sub.paused = true;
+        }
+      }
+      checkFlowControl();
+    });
+
+    ff.stderr.on('data', (chunk) => {
+      const str = chunk.toString();
+      session.stderrTail = (session.stderrTail + str).slice(-1200);
+    });
+
+    ff.on('close', (code) => {
+      session.ended = true;
+      if (roomStreams.get(roomId) === session) {
+        roomStreams.delete(roomId);
+      }
+      for (const sub of session.subscribers) {
+        if (sub.closed) continue;
+        if (!sub.headersSent) {
+          sub.res.status(502).json({
+            error: `Live stream initialization failed (exit ${code}): ${session.stderrTail.split('\n').slice(-2).join(' ')}`
+          });
+        } else if (!sub.res.writableEnded) {
+          sub.res.end();
+        }
+        sub.closed = true;
+      }
+      session.subscribers.clear();
+    });
+
+    ff.on('error', (err) => {
+      session.ended = true;
+      if (roomStreams.get(roomId) === session) {
+        roomStreams.delete(roomId);
+      }
+      for (const sub of session.subscribers) {
+        if (sub.closed) continue;
+        if (!sub.headersSent) {
+          sub.res.status(500).json({ error: `FFmpeg execution error: ${err.message}` });
+        } else if (!sub.res.writableEnded) {
+          sub.res.destroy(err);
+        }
+        sub.closed = true;
+      }
+      session.subscribers.clear();
+    });
+  }
+
+  // Cancel pending idle kill if a subscriber reconnects within grace period
+  if (session.cleanupTimer) {
+    clearTimeout(session.cleanupTimer);
+    session.cleanupTimer = null;
+  }
+
+  const sub = {
+    res,
+    origin: req.headers.origin || '*',
+    headersSent: false,
+    paused: false,
+    closed: false
+  };
+
+  session.subscribers.add(sub);
+
+  // Immediately replay cached ftyp+moov + initial chunks if FFmpeg already started emitting
+  if (session.hasFirstChunk && session.initChunks.length > 0) {
+    sub.headersSent = true;
+    res.writeHead(200, {
+      'Content-Type': 'video/mp4',
+      'Cache-Control': 'no-store, no-cache',
+      'Access-Control-Allow-Origin': sub.origin,
+      'Access-Control-Allow-Credentials': 'true',
+      'Access-Control-Expose-Headers': 'X-Video-Mode',
+      'Cross-Origin-Resource-Policy': 'cross-origin',
+      'X-Video-Mode': session.canCopyVideo ? 'copy' : 'transcode'
+    });
+    for (const buf of session.initChunks) {
+      if (sub.closed || res.destroyed) break;
+      if (!res.write(buf)) {
+        sub.paused = true;
+      }
     }
-    const ok = res.write(chunk);
-    if (!ok) {
-      ff.stdout.pause();
-    }
-  });
+    session.checkFlowControl?.();
+  }
 
   res.on('drain', () => {
-    if (!clientClosed && !ff.killed) {
-      ff.stdout.resume();
-    }
+    sub.paused = false;
+    session.checkFlowControl?.();
   });
 
-  ff.stderr.on('data', (chunk) => {
-    const str = chunk.toString();
-    stderrTail = (stderrTail + str).slice(-1200);
-  });
-
-  ff.on('close', (code) => {
-    if (roomProcesses.get(roomId) === ff) {
-      roomProcesses.delete(roomId);
-    }
-    if (clientClosed) return;
-    if (!headersSent) {
-      return res.status(502).json({
-        error: `Live stream initialization failed (exit ${code}): ${stderrTail.split('\n').slice(-2).join(' ')}`
-      });
-    }
-    if (!res.writableEnded) {
-      res.end();
-    }
-  });
-
-  ff.on('error', (err) => {
-    if (roomProcesses.get(roomId) === ff) {
-      roomProcesses.delete(roomId);
-    }
-    if (!clientClosed && !headersSent) {
-      res.status(500).json({ error: `FFmpeg execution error: ${err.message}` });
-    } else if (!res.writableEnded) {
-      res.destroy(err);
-    }
+  res.on('error', () => {
+    sub.closed = true;
+    session.subscribers.delete(sub);
+    session.checkFlowControl?.();
   });
 
   req.on('close', () => {
-    clientClosed = true;
-    if (!ff.killed) {
-      try {
-        ff.kill('SIGKILL');
-      } catch {
-        // Ignore
-      }
-    }
-    if (roomProcesses.get(roomId) === ff) {
-      roomProcesses.delete(roomId);
+    sub.closed = true;
+    session.subscribers.delete(sub);
+    session.checkFlowControl?.();
+    if (session.subscribers.size === 0 && !session.ended) {
+      session.cleanupTimer = setTimeout(() => {
+        if (session.subscribers.size === 0 && roomStreams.get(roomId) === session) {
+          killRoomProcess(roomId);
+        }
+      }, 3000);
     }
   });
 });

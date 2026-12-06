@@ -18,6 +18,8 @@ function getOrInitActiveRoom(roomId) {
       audioTracks: [],
       selectedAudioTrack: 0,
       subtitleTracks: [],
+      p2pFileMeta: null, // { mediaId, fileName, fileSize, mimeType }
+      transcodeState: null, // { streamUrl, startSec, audioIdx, copyHevc }
       playbackState: {
         isPlaying: false,
         currentTime: 0,
@@ -107,7 +109,7 @@ function setupSocketIO(io) {
     let currentRole = null; // 'host' | 'guest'
 
     // Join a private movie room (max 2 participants enforced)
-    socket.on('join-room', async ({ roomId, inviteToken }, callback) => {
+    socket.on('join-room', async ({ roomId, inviteToken, supportsP2PFile }, callback) => {
       try {
         const normalizedId = String(roomId || '').toUpperCase();
         const dbRoom = await fetchRoomFromDB(normalizedId);
@@ -158,7 +160,8 @@ function setupSocketIO(io) {
           username: socket.user.username,
           avatar_url: socket.user.avatar_url,
           connected: true,
-          buffering: false
+          buffering: false,
+          supportsP2PFile: Boolean(supportsP2PFile)
         };
 
         if (isHost) {
@@ -198,6 +201,8 @@ function setupSocketIO(io) {
           audioTracks: roomState.audioTracks,
           selectedAudioTrack: roomState.selectedAudioTrack,
           subtitleTracks: roomState.subtitleTracks,
+          p2pFileMeta: roomState.p2pFileMeta,
+          transcodeState: roomState.transcodeState,
           playbackState: syncedState,
           messages: roomState.messages.slice(-100)
         });
@@ -235,6 +240,8 @@ function setupSocketIO(io) {
       roomState.audioTracks = [];
       roomState.subtitleTracks = [];
       roomState.selectedAudioTrack = 0;
+      roomState.p2pFileMeta = null;
+      roomState.transcodeState = null;
       roomState.playbackState = {
         isPlaying: false,
         currentTime: 0,
@@ -306,9 +313,37 @@ function setupSocketIO(io) {
       socket.to(currentRoomId).emit('webrtc-ice-candidate', { candidate, fromRole: currentRole });
     });
 
-    socket.on('request-stream', () => {
+    // Host announces P2P DataChannel file streaming readiness (zero re-encoding, exact A/V sync)
+    socket.on('p2p-file-meta', (meta) => {
+      if (!currentRoomId || currentRole !== 'host') return;
+      const roomState = activeRooms.get(currentRoomId);
+      if (!roomState) return;
+      roomState.p2pFileMeta = meta || null;
+      roomState.transcodeState = null;
+      socket.to(currentRoomId).emit('p2p-file-meta', roomState.p2pFileMeta);
+    });
+
+    // Host announces shared server fMP4 stream state so guest connects directly to the same muxed FFmpeg stream
+    socket.on('transcode-stream-sync', (state) => {
+      if (!currentRoomId || currentRole !== 'host') return;
+      const roomState = activeRooms.get(currentRoomId);
+      if (!roomState) return;
+      roomState.transcodeState = state || null;
+      roomState.p2pFileMeta = null;
+      socket.to(currentRoomId).emit('transcode-stream-sync', roomState.transcodeState);
+    });
+
+    socket.on('request-stream', ({ supportsP2PFile, fallbackReason } = {}) => {
       if (!currentRoomId) return;
-      socket.to(currentRoomId).emit('stream-requested', { fromRole: currentRole });
+      const roomState = activeRooms.get(currentRoomId);
+      if (currentRole === 'guest' && roomState?.guest && typeof supportsP2PFile === 'boolean') {
+        roomState.guest.supportsP2PFile = supportsP2PFile;
+      }
+      socket.to(currentRoomId).emit('stream-requested', {
+        fromRole: currentRole,
+        supportsP2PFile,
+        fallbackReason
+      });
     });
 
     // Automatic partner buffering recovery signaling
